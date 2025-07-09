@@ -1,0 +1,19 @@
+# build artifacts
+*.o
+*.a
+*.so
+*.dSYM/
+
+# CLI / test binaries (built from tools/ and tests/)
+/tools/cairn
+/tools/cairn_inspect
+/tools/cairn_bench
+/tools/cairn_io
+/tests/smoke
+/tests/test_*
+!/tests/*.c
+
+# scratch
+*.db
+*.db-wal
+*.tmp
