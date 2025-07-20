@@ -66,3 +66,71 @@ offset  size  field
 6       2     frag        bytes lost to fragmentation
 8       4     next        chain pointer (overflow / freelist), else 0
 ```
+
+The cell pointer array (an array of `uint16_t` little-endian offsets, one per
+cell) immediately follows the header. Interior pages additionally store a
+`uint32_t` rightmost-child page number directly after the header, before the
+pointer array. Cell content is appended growing downward from the end of the
+page toward `cell_top`.
+
+### Cells
+
+Leaf cell:
+
+```
+varint  key_len
+varint  val_len          (total value length, even if spilled to overflow)
+1 byte  cell_flags       bit 0: value stored inline; else first overflow page
+key_len bytes  key
+if inline:   val_len bytes  value
+else:        4 bytes        first overflow page number
+```
+
+Interior cell:
+
+```
+varint  key_len
+4 bytes child            page number of the child <= separator key
+key_len bytes key
+```
+
+### Overflow pages
+
+When a value does not fit inline it is split across a chain of overflow pages.
+Each overflow page stores up to `page_size - sizeof(page_hdr)` payload bytes; the
+`next` field of the page header links to the following page, or 0 at the end.
+The total payload length is taken from the owning cell's `val_len`; the chain is
+walked until that many bytes have been gathered.
+
+### Freelist
+
+Freed pages are tracked on a singly linked list of trunk pages. Each trunk page
+header's `next` points to the following trunk; the trunk body is a `uint32_t`
+count followed by that many `uint32_t` page numbers of free leaf pages.
+
+## Write-ahead log
+
+When opened read/write with WAL enabled, modified pages are first appended to
+`<db>-wal` as frames, then checkpointed back into the main file. A WAL file is:
+
+```
+header:  magic "CairnWAL", page_size, salt(8), header checksum
+frame*:  page_number(4), commit_flag(4), salt(8), frame checksum(4), page image
+```
+
+On open, if a WAL is present its frames are validated (salt + checksum) and the
+committed prefix is replayed into the pager before normal operation. See
+`src/wal.c`.
+
+## Module map
+
+| file            | responsibility                                        |
+|-----------------|-------------------------------------------------------|
+| `util.c`        | endian, varint, CRC-32, small helpers                 |
+| `pager.c`       | page cache, file I/O, allocation, freelist            |
+| `meta.c`        | meta page read/validate/commit                        |
+| `wal.c`         | write-ahead log append, validation, recovery          |
+| `btree.c`       | B+-tree search / insert / delete / rebalance          |
+| `cursor.c`      | ordered iteration, seek                               |
+| `txn.c`         | transaction lifecycle, copy-on-write bookkeeping      |
+| `db.c`          | top-level open/close and the public API               |
