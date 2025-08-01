@@ -158,3 +158,165 @@ typedef struct cairn_cursor_frame {
     cairn_page *page;
     int index;                /* current cell index on this page       */
 } cairn_cursor_frame;
+
+struct cairn_txn {
+    cairn_db *db;
+    bool read_only;
+    bool done;
+    cairn_meta snapshot;      /* meta seen at begin time               */
+    uint32_t root;            /* working root for this txn             */
+    uint32_t catalog_root;    /* working catalog root                  */
+    uint32_t freelist_head;   /* working freelist trunk                */
+    uint64_t freelist_count;  /* working count of free pages           */
+    uint64_t txn_id;
+    /* scratch buffer used to materialize spilled values for get() */
+    uint8_t *value_buf;
+    size_t value_buf_cap;
+    cairn_cursor *cursors;    /* intrusive list of open cursors        */
+};
+
+struct cairn_cursor {
+    cairn_txn *txn;
+    cairn_cursor *next;       /* link in txn->cursors                  */
+    uint32_t root;           /* tree this cursor walks                 */
+    int depth;                /* number of valid frames                */
+    bool valid;               /* positioned on a live entry            */
+    cairn_cursor_frame stack[CAIRN_CURSOR_MAX_DEPTH];
+    /* scratch for returning keys that span the page in odd ways */
+    uint8_t *key_buf;
+    size_t key_buf_cap;
+};
+
+/* ------------------------------------------------------------------ */
+/* util.c                                                             */
+/* ------------------------------------------------------------------ */
+
+static inline uint16_t cairn_get_u16(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static inline uint32_t cairn_get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+static inline uint64_t cairn_get_u64(const uint8_t *p) {
+    return (uint64_t)cairn_get_u32(p) | ((uint64_t)cairn_get_u32(p + 4) << 32);
+}
+static inline void cairn_put_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+static inline void cairn_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+static inline void cairn_put_u64(uint8_t *p, uint64_t v) {
+    cairn_put_u32(p, (uint32_t)v);
+    cairn_put_u32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* LEB128 varints. Return number of bytes consumed/produced, or 0 on error. */
+int cairn_varint_decode(const uint8_t *p, const uint8_t *end, uint64_t *out);
+int cairn_varint_encode(uint8_t *p, uint8_t *end, uint64_t v);
+int cairn_varint_len(uint64_t v);
+
+uint32_t cairn_crc32(uint32_t seed, const void *data, size_t len);
+
+/* ------------------------------------------------------------------ */
+/* pager.c                                                            */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_pager_open(cairn_pager *p, int fd, uint32_t page_size,
+                          uint64_t page_count, bool read_only,
+                          size_t cache_cap);
+void cairn_pager_close(cairn_pager *p);
+
+/* Fetch page `pgno`, reading it from disk on a cache miss. The returned page
+ * is pinned; release it with cairn_pager_unref. */
+cairn_rc cairn_pager_get(cairn_pager *p, uint32_t pgno, cairn_page **out);
+
+/* Append a fresh, zero-filled page to the file and return it pinned & dirty. */
+cairn_rc cairn_pager_get_new(cairn_pager *p, cairn_page **out);
+
+void cairn_pager_ref(cairn_page *pg);
+void cairn_pager_unref(cairn_pager *p, cairn_page *pg);
+void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg);
+
+/* Write all dirty pages back; sync flushes them to stable storage. */
+cairn_rc cairn_pager_flush(cairn_pager *p);
+cairn_rc cairn_pager_sync(cairn_pager *p);
+
+/* Raw, cache-bypassing access used by the meta layer. */
+cairn_rc cairn_pager_read_raw(cairn_pager *p, uint32_t pgno, uint8_t *buf);
+cairn_rc cairn_pager_write_raw(cairn_pager *p, uint32_t pgno,
+                               const uint8_t *buf);
+
+/* ------------------------------------------------------------------ */
+/* meta.c                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Parse and validate a meta image (magic, version, page_size, checksum). */
+cairn_rc cairn_meta_parse(const uint8_t *buf, cairn_meta *out);
+void cairn_meta_serialize(const cairn_meta *m, uint8_t *page, uint32_t psize);
+
+/* Read both meta slots from the file, choosing the valid one with the highest
+ * txn_id. On success fills db->meta[], db->live and db->working. */
+cairn_rc cairn_meta_load(cairn_db *db);
+
+/* Write `m` into the meta slot not currently live, then advance db->live. */
+cairn_rc cairn_meta_commit(cairn_db *db, const cairn_meta *m);
+
+/* ------------------------------------------------------------------ */
+/* node.c - page/cell access shared by btree and cursor               */
+/* ------------------------------------------------------------------ */
+
+typedef struct leaf_cell {
+    const uint8_t *key;
+    uint32_t key_len;
+    uint64_t val_len;       /* logical value length (uncompressed)   */
+    uint64_t stored_len;    /* bytes actually in the overflow chain  */
+    uint8_t flags;
+    bool compressed;            /* overflow payload is lz-compressed   */
+    const uint8_t *inline_val;  /* valid iff flags & CELL_FLAG_INLINE */
+    uint32_t overflow;          /* first overflow page otherwise      */
+} leaf_cell;
+
+typedef struct interior_cell {
+    const uint8_t *key;
+    uint32_t key_len;
+    uint32_t child;
+} interior_cell;
+
+/* Header field accessors. */
+static inline uint8_t node_type(const uint8_t *pg) { return pg[PH_OFF_TYPE]; }
+static inline void node_set_type(uint8_t *pg, uint8_t t) { pg[PH_OFF_TYPE] = t; }
+static inline uint16_t node_ncells(const uint8_t *pg) {
+    return cairn_get_u16(pg + PH_OFF_NCELLS);
+}
+static inline void node_set_ncells(uint8_t *pg, uint16_t n) {
+    cairn_put_u16(pg + PH_OFF_NCELLS, n);
+}
+static inline uint16_t node_cell_top(const uint8_t *pg) {
+    return cairn_get_u16(pg + PH_OFF_CELL_TOP);
+}
+static inline void node_set_cell_top(uint8_t *pg, uint16_t v) {
+    cairn_put_u16(pg + PH_OFF_CELL_TOP, v);
+}
+static inline uint16_t node_frag(const uint8_t *pg) {
+    return cairn_get_u16(pg + PH_OFF_FRAG);
+}
+static inline void node_set_frag(uint8_t *pg, uint16_t v) {
+    cairn_put_u16(pg + PH_OFF_FRAG, v);
+}
+static inline uint32_t node_next(const uint8_t *pg) {
+    return cairn_get_u32(pg + PH_OFF_NEXT);
+}
+static inline void node_set_next(uint8_t *pg, uint32_t v) {
+    cairn_put_u32(pg + PH_OFF_NEXT, v);
+}
+static inline uint32_t node_rightmost(const uint8_t *pg) {
+    return cairn_get_u32(pg + INTERIOR_RIGHTMOST_OFF);
+}
+static inline void node_set_rightmost(uint8_t *pg, uint32_t v) {
+    cairn_put_u32(pg + INTERIOR_RIGHTMOST_OFF, v);
