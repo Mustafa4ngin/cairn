@@ -320,3 +320,164 @@ static inline uint32_t node_rightmost(const uint8_t *pg) {
 }
 static inline void node_set_rightmost(uint8_t *pg, uint32_t v) {
     cairn_put_u32(pg + INTERIOR_RIGHTMOST_OFF, v);
+}
+
+static inline int node_is_leaf(const uint8_t *pg) {
+    return node_type(pg) == CAIRN_PAGE_LEAF;
+}
+static inline size_t node_ptr_array_off(const uint8_t *pg) {
+    return node_is_leaf(pg) ? LEAF_PTR_ARRAY_OFF : INTERIOR_PTR_ARRAY_OFF;
+}
+static inline uint16_t node_cell_ptr(const uint8_t *pg, int i) {
+    return cairn_get_u16(pg + node_ptr_array_off(pg) + (size_t)i * 2);
+}
+static inline void node_set_cell_ptr(uint8_t *pg, int i, uint16_t off) {
+    cairn_put_u16(pg + node_ptr_array_off(pg) + (size_t)i * 2, off);
+}
+
+void node_init(uint8_t *pg, uint8_t type, uint32_t page_size);
+size_t node_free_space(const uint8_t *pg, uint32_t page_size);
+
+cairn_rc node_get_leaf(const uint8_t *pg, uint32_t page_size, int i,
+                       leaf_cell *out);
+cairn_rc node_get_interior(const uint8_t *pg, uint32_t page_size, int i,
+                           interior_cell *out);
+
+/* Serialized size a cell would occupy (content bytes, excluding the pointer). */
+size_t node_leaf_cell_size(uint32_t key_len, uint64_t val_len, bool inLine,
+                           bool compressed, uint64_t stored_len);
+size_t node_interior_cell_size(uint32_t key_len);
+
+/* Insert/remove cells. Insert returns CAIRN_FULL when the page lacks room.
+ * For a spilled value, `compressed`/`stored_len` describe the overflow chain. */
+cairn_rc node_insert_leaf(uint8_t *pg, uint32_t page_size, int index,
+                          const void *key, uint32_t key_len, const void *val,
+                          uint64_t val_len, bool inLine, uint32_t overflow,
+                          bool compressed, uint64_t stored_len);
+cairn_rc node_insert_interior(uint8_t *pg, uint32_t page_size, int index,
+                              const void *key, uint32_t key_len,
+                              uint32_t child);
+void node_delete(uint8_t *pg, uint32_t page_size, int index);
+
+/* Binary search for `key`; sets *index to the first cell >= key and *found on
+ * an exact match. Works for both node kinds. Returns CAIRN_CORRUPT if a cell
+ * cannot be parsed. */
+cairn_rc node_search(const uint8_t *pg, uint32_t page_size, const void *key,
+                     uint32_t key_len, int *index, bool *found);
+
+int cairn_key_cmp(const void *a, uint32_t alen, const void *b, uint32_t blen);
+
+/* named.c: open a cursor over the named-database catalog tree. */
+cairn_rc cairn_catalog_cursor(cairn_txn *txn, cairn_cursor **out);
+
+/* Overwrite the child pointer of interior cell `i` in place. */
+cairn_rc node_set_interior_child(uint8_t *pg, uint32_t page_size, int i,
+                                 uint32_t child);
+
+/* ------------------------------------------------------------------ */
+/* txn.c - allocation, freelist, lifecycle                            */
+/* ------------------------------------------------------------------ */
+
+/* Allocate a page for this write txn (reused from the freelist or freshly
+ * appended), returned pinned, dirty and zero-filled. */
+cairn_rc cairn_txn_alloc(cairn_txn *txn, cairn_page **out);
+
+/* Return a page to the freelist. */
+cairn_rc cairn_txn_free(cairn_txn *txn, uint32_t pgno);
+
+/* Pin a page for reading inside a txn (validated against the file size). */
+cairn_rc cairn_txn_page(cairn_txn *txn, uint32_t pgno, cairn_page **out);
+
+/* Grow txn->value_buf to at least `n` bytes. */
+cairn_rc cairn_txn_reserve_value(cairn_txn *txn, size_t n);
+
+/* Discard a write txn's uncommitted pages and restore the page count. */
+void cairn_pager_rollback(cairn_pager *p, uint64_t page_count);
+
+/* ------------------------------------------------------------------ */
+/* btree.c                                                            */
+/* ------------------------------------------------------------------ */
+
+/* These operate on an explicit tree root so the same machinery serves both the
+ * main database and named sub-databases. put may change the root (first insert
+ * or a root split) and writes the new value back through `rootp`. */
+cairn_rc cairn_btree_get(cairn_txn *txn, uint32_t root, const void *key,
+                         uint32_t key_len, cairn_val *out);
+cairn_rc cairn_btree_put(cairn_txn *txn, uint32_t *rootp, const void *key,
+                         uint32_t key_len, const void *val, uint64_t val_len,
+                         int flags);
+cairn_rc cairn_btree_del(cairn_txn *txn, uint32_t *rootp, const void *key,
+                         uint32_t key_len);
+
+/* Materialize a leaf cell's value (inline, spilled, or compressed) into the
+ * txn's value buffer. `cell` must reference a page that stays pinned for the
+ * duration of the call. */
+cairn_rc cairn_value_materialize(cairn_txn *txn, const leaf_cell *cell,
+                                 cairn_val *out);
+
+/* Overflow chains. */
+cairn_rc cairn_overflow_write(cairn_txn *txn, const void *data, uint64_t len,
+                              uint32_t *first_out);
+cairn_rc cairn_overflow_read(cairn_txn *txn, uint32_t first, uint64_t len,
+                             uint8_t *dst);
+cairn_rc cairn_overflow_free(cairn_txn *txn, uint32_t first, uint64_t len);
+
+/* Largest value stored inline; bigger values spill to overflow pages. */
+static inline size_t cairn_inline_max(uint32_t page_size) {
+    return (page_size - PAGE_HDR_SIZE) / 4;
+}
+static inline size_t cairn_overflow_capacity(uint32_t page_size) {
+    return page_size - PAGE_HDR_SIZE;
+}
+
+/* ------------------------------------------------------------------ */
+/* wal.c - write-ahead log                                            */
+/* ------------------------------------------------------------------ */
+
+#define CAIRN_WAL_VERSION 1u
+#define CAIRN_WAL_HDR_SIZE 32u
+#define CAIRN_WAL_FRAME_HDR 24u
+
+enum {
+    WAL_OFF_MAGIC = 0,
+    WAL_OFF_VERSION = 8,
+    WAL_OFF_PAGE_SIZE = 12,
+    WAL_OFF_SALT = 16,
+    WAL_OFF_FRAME_COUNT = 24,
+    WAL_OFF_HDR_CRC = 28
+};
+enum {
+    WFR_OFF_PGNO = 0,
+    WFR_OFF_COMMIT = 4,
+    WFR_OFF_SALT = 8,
+    WFR_OFF_PAGE_CRC = 16,
+    WFR_OFF_HDR_CRC = 20
+};
+
+/* Callback invoked for each committed page during replay. */
+typedef cairn_rc (*cairn_wal_apply)(void *ctx, uint32_t pgno,
+                                    const uint8_t *page, uint32_t page_size);
+
+/* Parse a WAL image and replay its committed prefix through `apply`. This is
+ * the entry point exercised by the wal fuzzer. */
+cairn_rc cairn_wal_replay(const uint8_t *data, size_t len,
+                          cairn_wal_apply apply, void *ctx);
+
+/* Recover from <db>-wal into the main file, then remove the log. */
+cairn_rc cairn_wal_recover_file(cairn_pager *p, const char *wal_path);
+
+/* Minimal append-only writer used by tests and the checkpoint path. */
+typedef struct cairn_wal_writer {
+    int fd;
+    uint32_t page_size;
+    uint64_t salt;
+    uint32_t frames;
+} cairn_wal_writer;
+
+cairn_rc cairn_wal_writer_open(cairn_wal_writer *w, const char *path,
+                               uint32_t page_size, uint64_t salt);
+cairn_rc cairn_wal_writer_frame(cairn_wal_writer *w, uint32_t pgno,
+                                const uint8_t *page, int commit);
+cairn_rc cairn_wal_writer_close(cairn_wal_writer *w);
+
+#endif /* CAIRN_INTERNAL_H */
