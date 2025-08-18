@@ -105,3 +105,111 @@ static void cache_remove(cairn_pager *p, cairn_page *pg) {
         pp = &(*pp)->hash_next;
     }
 }
+
+/* LRU list: head is most-recently-used. */
+static void lru_unlink(cairn_pager *p, cairn_page *pg) {
+    if (pg->lru_prev)
+        pg->lru_prev->lru_next = pg->lru_next;
+    else
+        p->lru_head = pg->lru_next;
+    if (pg->lru_next)
+        pg->lru_next->lru_prev = pg->lru_prev;
+    else
+        p->lru_tail = pg->lru_prev;
+    pg->lru_prev = pg->lru_next = NULL;
+}
+
+static void lru_push_front(cairn_pager *p, cairn_page *pg) {
+    pg->lru_prev = NULL;
+    pg->lru_next = p->lru_head;
+    if (p->lru_head)
+        p->lru_head->lru_prev = pg;
+    p->lru_head = pg;
+    if (!p->lru_tail)
+        p->lru_tail = pg;
+}
+
+static void lru_touch(cairn_pager *p, cairn_page *pg) {
+    lru_unlink(p, pg);
+    lru_push_front(p, pg);
+    pg->lru_tick = ++p->lru_clock;
+}
+
+static cairn_rc page_writeback(cairn_pager *p, cairn_page *pg) {
+    if (!pg->dirty)
+        return CAIRN_OK;
+    cairn_rc rc = cairn_pager_write_raw(p, pg->pgno, pg->data);
+    if (rc == CAIRN_OK)
+        pg->dirty = false;
+    return rc;
+}
+
+static void page_free(cairn_page *pg) {
+    free(pg->data);
+    free(pg);
+}
+
+/* Reclaim one clean, unpinned page from the LRU tail. Returns true if a slot
+ * was freed. Dirty pages are written back first. */
+static bool cache_evict_one(cairn_pager *p) {
+    for (cairn_page *pg = p->lru_tail; pg; pg = pg->lru_prev) {
+        if (pg->refs != 0)
+            continue;
+        if (pg->dirty && page_writeback(p, pg) != CAIRN_OK)
+            continue;
+        lru_unlink(p, pg);
+        cache_remove(p, pg);
+        page_free(pg);
+        return true;
+    }
+    return false;
+}
+
+static cairn_page *page_alloc(cairn_pager *p, uint32_t pgno) {
+    cairn_page *pg = calloc(1, sizeof(*pg));
+    if (!pg)
+        return NULL;
+    pg->data = calloc(1, p->page_size);
+    if (!pg->data) {
+        free(pg);
+        return NULL;
+    }
+    pg->pgno = pgno;
+    return pg;
+}
+
+/* ------------------------------------------------------------------ */
+/* lifecycle                                                          */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_pager_open(cairn_pager *p, int fd, uint32_t page_size,
+                          uint64_t page_count, bool read_only,
+                          size_t cache_cap) {
+    memset(p, 0, sizeof(*p));
+    p->fd = fd;
+    p->page_size = page_size;
+    p->page_count = page_count;
+    p->read_only = read_only;
+    p->cache_cap = cache_cap ? cache_cap : 1024;
+    p->hash_size = round_pow2(p->cache_cap * 2);
+    p->hash = calloc(p->hash_size, sizeof(*p->hash));
+    if (!p->hash)
+        return CAIRN_NOMEM;
+    return CAIRN_OK;
+}
+
+void cairn_pager_close(cairn_pager *p) {
+    if (!p->hash)
+        return;
+    cairn_page *pg = p->lru_head;
+    while (pg) {
+        cairn_page *next = pg->lru_next;
+        page_writeback(p, pg);
+        page_free(pg);
+        pg = next;
+    }
+    free(p->hash);
+    p->hash = NULL;
+    p->lru_head = p->lru_tail = NULL;
+    p->cache_count = 0;
+}
