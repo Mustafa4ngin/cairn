@@ -213,3 +213,110 @@ void cairn_pager_close(cairn_pager *p) {
     p->lru_head = p->lru_tail = NULL;
     p->cache_count = 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* page access                                                        */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_pager_get(cairn_pager *p, uint32_t pgno, cairn_page **out) {
+    if (pgno >= p->page_count)
+        return CAIRN_CORRUPT;
+
+    cairn_page *pg = cache_lookup(p, pgno);
+    if (pg) {
+        pg->refs++;
+        lru_touch(p, pg);
+        *out = pg;
+        return CAIRN_OK;
+    }
+
+    if (p->cache_count >= p->cache_cap)
+        cache_evict_one(p);
+
+    pg = page_alloc(p, pgno);
+    if (!pg)
+        return CAIRN_NOMEM;
+
+    cairn_rc rc = cairn_pager_read_raw(p, pgno, pg->data);
+    if (rc != CAIRN_OK) {
+        page_free(pg);
+        return rc;
+    }
+
+    pg->refs = 1;
+    cache_insert(p, pg);
+    lru_push_front(p, pg);
+    pg->lru_tick = ++p->lru_clock;
+    *out = pg;
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_pager_get_new(cairn_pager *p, cairn_page **out) {
+    if (p->read_only)
+        return CAIRN_READONLY;
+
+    uint32_t pgno = (uint32_t)p->page_count;
+
+    if (p->cache_count >= p->cache_cap)
+        cache_evict_one(p);
+
+    cairn_page *pg = page_alloc(p, pgno);
+    if (!pg)
+        return CAIRN_NOMEM;
+
+    pg->refs = 1;
+    pg->dirty = true;
+    p->page_count++;
+    cache_insert(p, pg);
+    lru_push_front(p, pg);
+    pg->lru_tick = ++p->lru_clock;
+    *out = pg;
+    return CAIRN_OK;
+}
+
+void cairn_pager_ref(cairn_page *pg) {
+    pg->refs++;
+}
+
+void cairn_pager_unref(cairn_pager *p, cairn_page *pg) {
+    (void)p;
+    if (pg && pg->refs > 0)
+        pg->refs--;
+}
+
+void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg) {
+    (void)p;
+    pg->dirty = true;
+}
+
+cairn_rc cairn_pager_flush(cairn_pager *p) {
+    for (cairn_page *pg = p->lru_head; pg; pg = pg->lru_next) {
+        cairn_rc rc = page_writeback(p, pg);
+        if (rc != CAIRN_OK)
+            return rc;
+    }
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_pager_sync(cairn_pager *p) {
+    cairn_rc rc = cairn_pager_flush(p);
+    if (rc != CAIRN_OK)
+        return rc;
+    if (!p->read_only && fsync(p->fd) != 0)
+        return CAIRN_IOERR;
+    return CAIRN_OK;
+}
+
+void cairn_pager_rollback(cairn_pager *p, uint64_t page_count) {
+    cairn_page *pg = p->lru_head;
+    while (pg) {
+        cairn_page *next = pg->lru_next;
+        if (pg->dirty) {
+            lru_unlink(p, pg);
+            cache_remove(p, pg);
+            page_free(pg);
+        }
+        pg = next;
+    }
+    p->page_count = page_count;
+}
