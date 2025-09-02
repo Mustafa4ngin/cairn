@@ -71,3 +71,75 @@ void cairn_meta_serialize(const cairn_meta *m, uint8_t *page, uint32_t psize) {
     cairn_put_u64(page + META_OFF_TXN_ID, m->txn_id);
     cairn_put_u32(page + META_OFF_CATALOG, m->catalog_root);
     uint32_t crc = cairn_crc32(0, page, META_OFF_CHECKSUM);
+    cairn_put_u32(page + META_OFF_CHECKSUM, crc);
+}
+
+/* Read META_SIZE bytes at a byte offset directly from the fd. */
+static cairn_rc read_meta_at(int fd, uint64_t off, cairn_meta *out) {
+    uint8_t buf[META_SIZE];
+    size_t got = 0;
+    while (got < sizeof(buf)) {
+        ssize_t n = pread(fd, buf + got, sizeof(buf) - got, (off_t)(off + got));
+        if (n < 0)
+            return CAIRN_IOERR;
+        if (n == 0)
+            return CAIRN_CORRUPT;
+        got += (size_t)n;
+    }
+    return cairn_meta_parse(buf, out);
+}
+
+cairn_rc cairn_meta_load(cairn_db *db) {
+    int fd = db->pager.fd;
+    cairn_meta a, b;
+    bool a_ok = false, b_ok = false;
+
+    /* Meta A pins down the page size. */
+    if (read_meta_at(fd, 0, &a) == CAIRN_OK)
+        a_ok = true;
+
+    uint32_t psize = a_ok ? a.page_size : 0;
+    if (psize == 0)
+        return CAIRN_CORRUPT; /* cannot locate meta B without a page size */
+
+    if (read_meta_at(fd, psize, &b) == CAIRN_OK && b.page_size == psize)
+        b_ok = true;
+
+    if (!a_ok && !b_ok)
+        return CAIRN_CORRUPT;
+
+    int live;
+    if (a_ok && b_ok)
+        live = (b.txn_id > a.txn_id) ? 1 : 0;
+    else
+        live = a_ok ? 0 : 1;
+
+    db->meta[0] = a;
+    db->meta[1] = b;
+    db->live = live;
+    db->working = db->meta[live];
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_meta_commit(cairn_db *db, const cairn_meta *m) {
+    int target = 1 - db->live;
+    uint32_t psize = db->pager.page_size;
+
+    uint8_t *page = malloc(psize);
+    if (!page)
+        return CAIRN_NOMEM;
+
+    cairn_meta_serialize(m, page, psize);
+    cairn_rc rc = cairn_pager_write_raw(&db->pager, (uint32_t)target, page);
+    free(page);
+    if (rc != CAIRN_OK)
+        return rc;
+
+    if (!(db->flags & CAIRN_NOSYNC) && fsync(db->pager.fd) != 0)
+        return CAIRN_IOERR;
+
+    db->meta[target] = *m;
+    db->live = target;
+    db->working = *m;
+    return CAIRN_OK;
+}
