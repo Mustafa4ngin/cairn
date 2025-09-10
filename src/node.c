@@ -125,3 +125,130 @@ cairn_rc node_get_interior(const uint8_t *pg, uint32_t page_size, int i,
         return CAIRN_CORRUPT;
 
     const uint8_t *p = pg + off;
+    const uint8_t *end = pg + page_size;
+
+    uint64_t kl;
+    int k = cairn_varint_decode(p, end, &kl);
+    if (k == 0)
+        return CAIRN_CORRUPT;
+    p += k;
+    if ((uint64_t)(end - p) < 4)
+        return CAIRN_CORRUPT;
+    uint32_t child = cairn_get_u32(p);
+    p += 4;
+
+    if (kl > page_size)
+        return CAIRN_CORRUPT;
+    if ((uint64_t)(end - p) < kl)
+        return CAIRN_CORRUPT;
+
+    out->key = p;
+    out->key_len = (uint32_t)kl;
+    out->child = child;
+    return CAIRN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* sizing                                                             */
+/* ------------------------------------------------------------------ */
+
+size_t node_leaf_cell_size(uint32_t key_len, uint64_t val_len, bool inLine,
+                           bool compressed, uint64_t stored_len) {
+    size_t s = (size_t)cairn_varint_len(key_len) +
+               (size_t)cairn_varint_len(val_len) + 1u + key_len;
+    if (compressed)
+        s += (size_t)cairn_varint_len(stored_len);
+    s += inLine ? (size_t)val_len : 4u;
+    return s;
+}
+
+size_t node_interior_cell_size(uint32_t key_len) {
+    return (size_t)cairn_varint_len(key_len) + 4u + key_len;
+}
+
+static size_t cell_size_at(const uint8_t *pg, uint32_t page_size, int i) {
+    if (node_is_leaf(pg)) {
+        leaf_cell c;
+        if (node_get_leaf(pg, page_size, i, &c) != CAIRN_OK)
+            return 0;
+        return node_leaf_cell_size(c.key_len, c.val_len,
+                                   (c.flags & CELL_FLAG_INLINE) != 0,
+                                   c.compressed, c.stored_len);
+    } else {
+        interior_cell c;
+        if (node_get_interior(pg, page_size, i, &c) != CAIRN_OK)
+            return 0;
+        return node_interior_cell_size(c.key_len);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* compaction & editing                                               */
+/* ------------------------------------------------------------------ */
+
+static cairn_rc node_compact(uint8_t *pg, uint32_t page_size) {
+    uint8_t *tmp = malloc(page_size);
+    if (!tmp)
+        return CAIRN_NOMEM;
+
+    int n = node_ncells(pg);
+    size_t hdr = node_ptr_array_off(pg) + (size_t)n * 2;
+    memcpy(tmp, pg, hdr);
+
+    size_t top = page_size;
+    for (int i = 0; i < n; i++) {
+        size_t csz = cell_size_at(pg, page_size, i);
+        uint16_t off = node_cell_ptr(pg, i);
+        top -= csz;
+        memcpy(tmp + top, pg + off, csz);
+        cairn_put_u16(tmp + node_ptr_array_off(pg) + (size_t)i * 2,
+                      (uint16_t)top);
+    }
+    node_set_cell_top(tmp, (uint16_t)top);
+    node_set_frag(tmp, 0);
+    memcpy(pg, tmp, page_size);
+    free(tmp);
+    return CAIRN_OK;
+}
+
+/* Reserve `csz` content bytes plus a pointer slot, compacting if needed.
+ * On success returns the offset where the caller should write the cell. */
+static cairn_rc reserve_cell(uint8_t *pg, uint32_t page_size, size_t csz,
+                             uint16_t *out_off) {
+    size_t need = csz + 2; /* pointer slot too */
+    if (contiguous_gap(pg) < need) {
+        if (node_free_space(pg, page_size) < need)
+            return CAIRN_FULL;
+        cairn_rc rc = node_compact(pg, page_size);
+        if (rc != CAIRN_OK)
+            return rc;
+        if (contiguous_gap(pg) < need)
+            return CAIRN_FULL;
+    }
+    uint16_t top = node_cell_top(pg);
+    top = (uint16_t)(top - csz);
+    node_set_cell_top(pg, top);
+    *out_off = top;
+    return CAIRN_OK;
+}
+
+cairn_rc node_insert_leaf(uint8_t *pg, uint32_t page_size, int index,
+                          const void *key, uint32_t key_len, const void *val,
+                          uint64_t val_len, bool inLine, uint32_t overflow,
+                          bool compressed, uint64_t stored_len) {
+    size_t csz =
+        node_leaf_cell_size(key_len, val_len, inLine, compressed, stored_len);
+    uint16_t off;
+    cairn_rc rc = reserve_cell(pg, page_size, csz, &off);
+    if (rc != CAIRN_OK)
+        return rc;
+
+    uint8_t *p = pg + off;
+    uint8_t *cend = pg + page_size;
+    p += cairn_varint_encode(p, cend, key_len);
+    p += cairn_varint_encode(p, cend, val_len);
+    uint8_t flags = 0;
+    if (inLine)
+        flags |= CELL_FLAG_INLINE;
+    if (compressed)
+        flags |= CELL_FLAG_COMPRESSED;
