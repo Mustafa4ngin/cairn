@@ -252,3 +252,130 @@ cairn_rc node_insert_leaf(uint8_t *pg, uint32_t page_size, int index,
         flags |= CELL_FLAG_INLINE;
     if (compressed)
         flags |= CELL_FLAG_COMPRESSED;
+    *p++ = flags;
+    if (compressed)
+        p += cairn_varint_encode(p, cend, stored_len);
+    memcpy(p, key, key_len);
+    p += key_len;
+    if (inLine) {
+        if (val_len)
+            memcpy(p, val, (size_t)val_len);
+    } else {
+        cairn_put_u32(p, overflow);
+    }
+
+    int n = node_ncells(pg);
+    uint8_t *arr = pg + node_ptr_array_off(pg);
+    memmove(arr + (size_t)(index + 1) * 2, arr + (size_t)index * 2,
+            (size_t)(n - index) * 2);
+    cairn_put_u16(arr + (size_t)index * 2, off);
+    node_set_ncells(pg, (uint16_t)(n + 1));
+    return CAIRN_OK;
+}
+
+cairn_rc node_insert_interior(uint8_t *pg, uint32_t page_size, int index,
+                              const void *key, uint32_t key_len,
+                              uint32_t child) {
+    size_t csz = node_interior_cell_size(key_len);
+    uint16_t off;
+    cairn_rc rc = reserve_cell(pg, page_size, csz, &off);
+    if (rc != CAIRN_OK)
+        return rc;
+
+    uint8_t *p = pg + off;
+    uint8_t *cend = pg + page_size;
+    p += cairn_varint_encode(p, cend, key_len);
+    cairn_put_u32(p, child);
+    p += 4;
+    memcpy(p, key, key_len);
+
+    int n = node_ncells(pg);
+    uint8_t *arr = pg + node_ptr_array_off(pg);
+    memmove(arr + (size_t)(index + 1) * 2, arr + (size_t)index * 2,
+            (size_t)(n - index) * 2);
+    cairn_put_u16(arr + (size_t)index * 2, off);
+    node_set_ncells(pg, (uint16_t)(n + 1));
+    return CAIRN_OK;
+}
+
+void node_delete(uint8_t *pg, uint32_t page_size, int index) {
+    int n = node_ncells(pg);
+    if (index < 0 || index >= n)
+        return;
+
+    size_t csz = cell_size_at(pg, page_size, index);
+    uint16_t off = node_cell_ptr(pg, index);
+
+    if (off == node_cell_top(pg))
+        node_set_cell_top(pg, (uint16_t)(off + csz)); /* reclaim contiguous */
+    else
+        node_set_frag(pg, (uint16_t)(node_frag(pg) + csz));
+
+    uint8_t *arr = pg + node_ptr_array_off(pg);
+    memmove(arr + (size_t)index * 2, arr + (size_t)(index + 1) * 2,
+            (size_t)(n - index - 1) * 2);
+    node_set_ncells(pg, (uint16_t)(n - 1));
+}
+
+cairn_rc node_set_interior_child(uint8_t *pg, uint32_t page_size, int i,
+                                 uint32_t child) {
+    int n = node_ncells(pg);
+    if (i < 0 || i >= n)
+        return CAIRN_CORRUPT;
+    if (node_ptr_array_off(pg) + (size_t)(i + 1) * 2 > page_size)
+        return CAIRN_CORRUPT;
+    uint16_t off = node_cell_ptr(pg, i);
+    if (off < PAGE_HDR_SIZE || off >= page_size)
+        return CAIRN_CORRUPT;
+    uint8_t *p = pg + off;
+    const uint8_t *end = pg + page_size;
+    uint64_t kl;
+    int k = cairn_varint_decode(p, end, &kl);
+    if (k == 0)
+        return CAIRN_CORRUPT;
+    p += k;
+    if ((uint64_t)(end - p) < 4)
+        return CAIRN_CORRUPT;
+    cairn_put_u32(p, child);
+    return CAIRN_OK;
+}
+
+cairn_rc node_search(const uint8_t *pg, uint32_t page_size, const void *key,
+                     uint32_t key_len, int *index, bool *found) {
+    int lo = 0, hi = node_ncells(pg);
+    int leaf = node_is_leaf(pg);
+    *found = false;
+
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        const uint8_t *ck;
+        uint32_t cklen;
+        if (leaf) {
+            leaf_cell c;
+            cairn_rc rc = node_get_leaf(pg, page_size, mid, &c);
+            if (rc != CAIRN_OK)
+                return rc;
+            ck = c.key;
+            cklen = c.key_len;
+        } else {
+            interior_cell c;
+            cairn_rc rc = node_get_interior(pg, page_size, mid, &c);
+            if (rc != CAIRN_OK)
+                return rc;
+            ck = c.key;
+            cklen = c.key_len;
+        }
+        int cmp = cairn_key_cmp(key, key_len, ck, cklen);
+        if (cmp == 0) {
+            *index = mid;
+            *found = true;
+            return CAIRN_OK;
+        }
+        if (cmp < 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    *index = lo;
+    return CAIRN_OK;
+}
