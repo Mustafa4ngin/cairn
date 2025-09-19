@@ -90,3 +90,94 @@ static void test_leaf_fill_and_compact(void) {
         node_delete(pg, PS, i);
 
     int inserted = 0;
+    for (int j = 0; j < n; j++) {
+        char k[16], v[64];
+        sprintf(k, "z%06d", j);
+        memset(v, 'y', 50);
+        int idx;
+        bool found;
+        node_search(pg, PS, k, strlen(k), &idx, &found);
+        if (node_insert_leaf(pg, PS, idx, k, strlen(k), v, 50, true, 0, false, 0) ==
+            CAIRN_OK)
+            inserted++;
+        else
+            break;
+    }
+    assert(inserted > 0);
+
+    /* everything still parses and stays ordered after compaction */
+    const uint8_t *prev = NULL;
+    uint32_t plen = 0;
+    for (int i = 0; i < node_ncells(pg); i++) {
+        leaf_cell c;
+        assert(node_get_leaf(pg, PS, i, &c) == CAIRN_OK);
+        if (prev)
+            assert(cairn_key_cmp(prev, plen, c.key, c.key_len) < 0);
+        prev = c.key;
+        plen = c.key_len;
+    }
+    free(pg);
+}
+
+static void test_interior(void) {
+    uint8_t *pg = calloc(1, PS);
+    node_init(pg, CAIRN_PAGE_INTERIOR, PS);
+    node_set_rightmost(pg, 999);
+
+    const char *seps[] = {"d", "h", "m", "t"};
+    uint32_t children[] = {10, 20, 30, 40};
+    for (int i = 0; i < 4; i++) {
+        int idx;
+        bool found;
+        node_search(pg, PS, seps[i], 1, &idx, &found);
+        assert(node_insert_interior(pg, PS, idx, seps[i], 1, children[i]) ==
+               CAIRN_OK);
+    }
+    assert(node_ncells(pg) == 4);
+    assert(node_rightmost(pg) == 999);
+
+    for (int i = 0; i < 4; i++) {
+        interior_cell c;
+        assert(node_get_interior(pg, PS, i, &c) == CAIRN_OK);
+        assert(c.child == children[i]);
+    }
+
+    /* rewrite a child pointer in place */
+    assert(node_set_interior_child(pg, PS, 2, 333) == CAIRN_OK);
+    interior_cell c;
+    assert(node_get_interior(pg, PS, 2, &c) == CAIRN_OK);
+    assert(c.child == 333);
+
+    free(pg);
+}
+
+static void test_corrupt_rejection(void) {
+    uint8_t *pg = calloc(1, PS);
+    node_init(pg, CAIRN_PAGE_LEAF, PS);
+
+    /* claim cells that are not actually present */
+    node_set_ncells(pg, 5);
+    leaf_cell c;
+    assert(node_get_leaf(pg, PS, 0, &c) == CAIRN_CORRUPT);
+
+    /* claim an absurd cell count so the pointer array spills off the page */
+    node_set_ncells(pg, 60000);
+    assert(node_get_leaf(pg, PS, 40000, &c) == CAIRN_CORRUPT);
+
+    /* a valid count but a pointer that lands outside the page body */
+    node_init(pg, CAIRN_PAGE_LEAF, PS);
+    node_set_ncells(pg, 1);
+    cairn_put_u16(pg + LEAF_PTR_ARRAY_OFF, PS - 1); /* offset near the very end */
+    assert(node_get_leaf(pg, PS, 0, &c) == CAIRN_CORRUPT);
+
+    free(pg);
+}
+
+int main(void) {
+    test_leaf_basic();
+    test_leaf_fill_and_compact();
+    test_interior();
+    test_corrupt_rejection();
+    printf("test_node: OK\n");
+    return 0;
+}
