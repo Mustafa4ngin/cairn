@@ -60,3 +60,64 @@ static void test_delete_reclaim(void) {
         for (;; n++) {
             char k[24], v[40];
             sprintf(k, "r%dk%08d", round, n);
+            memset(v, 'a' + round, 30);
+            int idx;
+            bool found;
+            node_search(pg, PS, k, strlen(k), &idx, &found);
+            if (node_insert_leaf(pg, PS, idx, k, strlen(k), v, 30, true, 0, false, 0) !=
+                CAIRN_OK)
+                break;
+        }
+        assert(n > 5);
+        while (node_ncells(pg) > 0)
+            node_delete(pg, PS, 0);
+        assert(node_ncells(pg) == 0);
+    }
+    free(pg);
+}
+
+static void test_corrupt(void) {
+    uint8_t *pg = calloc(1, PS);
+    leaf_cell lc;
+    interior_cell ic;
+
+    /* a cell pointer into the header area */
+    node_init(pg, CAIRN_PAGE_LEAF, PS);
+    node_set_ncells(pg, 1);
+    cairn_put_u16(pg + LEAF_PTR_ARRAY_OFF, 2); /* < PAGE_HDR_SIZE */
+    assert(node_get_leaf(pg, PS, 0, &lc) == CAIRN_CORRUPT);
+
+    /* a key length that overruns the page */
+    node_init(pg, CAIRN_PAGE_LEAF, PS);
+    {
+        uint16_t off = PS - 6;
+        node_set_ncells(pg, 1);
+        node_set_cell_top(pg, off);
+        cairn_put_u16(pg + LEAF_PTR_ARRAY_OFF, off);
+        uint8_t *cell = pg + off;
+        cell[0] = 0x7f; /* key_len = 127, far past the 6 bytes left */
+        cell[1] = 0x00; /* val_len = 0 */
+        cell[2] = CELL_FLAG_INLINE;
+        assert(node_get_leaf(pg, PS, 0, &lc) == CAIRN_CORRUPT);
+    }
+
+    /* interior cell whose child field is past the end */
+    node_init(pg, CAIRN_PAGE_INTERIOR, PS);
+    {
+        uint16_t off = PS - 2;
+        node_set_ncells(pg, 1);
+        node_set_cell_top(pg, off);
+        cairn_put_u16(pg + INTERIOR_PTR_ARRAY_OFF, off);
+        pg[off] = 0x01; /* key_len = 1, then needs 4 bytes child -> overruns */
+        assert(node_get_interior(pg, PS, 0, &ic) == CAIRN_CORRUPT);
+    }
+    free(pg);
+}
+
+int main(void) {
+    test_interior_fill();
+    test_delete_reclaim();
+    test_corrupt();
+    printf("test_node_edge: OK\n");
+    return 0;
+}
