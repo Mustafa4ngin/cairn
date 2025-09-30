@@ -63,3 +63,67 @@ cairn_rc cairn_txn_alloc(cairn_txn *txn, cairn_page **out) {
         rc = cairn_pager_get(p, reused, &np);
         if (rc != CAIRN_OK)
             return rc;
+        memset(np->data, 0, psize);
+        cairn_pager_mark_dirty(p, np);
+        if (txn->freelist_count)
+            txn->freelist_count--;
+        *out = np;
+        return CAIRN_OK;
+    }
+
+    return cairn_pager_get_new(p, out);
+}
+
+cairn_rc cairn_txn_free(cairn_txn *txn, uint32_t pgno) {
+    if (pgno < CAIRN_FIRST_DATA_PAGE)
+        return CAIRN_OK; /* never reclaim meta pages */
+
+    cairn_pager *p = &txn->db->pager;
+    uint32_t psize = p->page_size;
+
+    if (txn->freelist_head != 0) {
+        cairn_page *trunk;
+        cairn_rc rc = cairn_pager_get(p, txn->freelist_head, &trunk);
+        if (rc != CAIRN_OK)
+            return rc;
+        uint8_t *t = trunk->data;
+        uint32_t count = cairn_get_u32(t + TRUNK_COUNT_OFF);
+        if (count < trunk_capacity(psize)) {
+            cairn_put_u32(t + TRUNK_ENTRY_OFF + (size_t)count * 4, pgno);
+            cairn_put_u32(t + TRUNK_COUNT_OFF, count + 1);
+            cairn_pager_mark_dirty(p, trunk);
+            cairn_pager_unref(p, trunk);
+            txn->freelist_count++;
+            return CAIRN_OK;
+        }
+        cairn_pager_unref(p, trunk);
+        /* current trunk is full: pgno becomes a new trunk below */
+    }
+
+    cairn_page *np;
+    cairn_rc rc = cairn_pager_get(p, pgno, &np);
+    if (rc != CAIRN_OK)
+        return rc;
+    node_init(np->data, CAIRN_PAGE_FREELIST, psize);
+    node_set_next(np->data, txn->freelist_head);
+    cairn_put_u32(np->data + TRUNK_COUNT_OFF, 0);
+    cairn_pager_mark_dirty(p, np);
+    cairn_pager_unref(p, np);
+    txn->freelist_head = pgno;
+    txn->freelist_count++;
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_txn_reserve_value(cairn_txn *txn, size_t n) {
+    if (n <= txn->value_buf_cap)
+        return CAIRN_OK;
+    size_t cap = txn->value_buf_cap ? txn->value_buf_cap : 256;
+    while (cap < n)
+        cap *= 2;
+    uint8_t *nb = realloc(txn->value_buf, cap);
+    if (!nb)
+        return CAIRN_NOMEM;
+    txn->value_buf = nb;
+    txn->value_buf_cap = cap;
+    return CAIRN_OK;
+}
