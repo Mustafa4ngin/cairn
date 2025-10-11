@@ -633,3 +633,214 @@ cairn_rc cairn_btree_put(cairn_txn *txn, uint32_t *rootp, const void *key,
         uint64_t chain_len = val_len;
         uint8_t *comp = NULL;
         size_t clen = 0;
+        if (cairn_lz_compress(val, val_len, &comp, &clen) == CAIRN_OK &&
+            clen < val_len) {
+            compressed = true;
+            chain = comp;
+            chain_len = clen;
+            stored = clen;
+        }
+        cairn_rc rc = cairn_overflow_write(txn, chain, chain_len, &overflow);
+        free(comp);
+        if (rc != CAIRN_OK)
+            return rc;
+    }
+
+    if (*rootp == 0) {
+        cairn_page *pg;
+        cairn_rc rc = cairn_txn_alloc(txn, &pg);
+        if (rc != CAIRN_OK) {
+            if (!inLine)
+                cairn_overflow_free(txn, overflow, stored);
+            return rc;
+        }
+        node_init(pg->data, CAIRN_PAGE_LEAF, psize);
+        rc = node_insert_leaf(pg->data, psize, 0, key, key_len, val, val_len,
+                              inLine, overflow, compressed, stored);
+        cairn_pager_mark_dirty(p, pg);
+        *rootp = pg->pgno;
+        cairn_pager_unref(p, pg);
+        return rc;
+    }
+
+    ins_result out = {0};
+    cairn_rc rc = insert_rec(txn, *rootp, key, key_len, inLine, val, val_len,
+                             overflow, compressed, stored, flags, &out);
+    if (rc != CAIRN_OK) {
+        free(out.sep);
+        if (!inLine && rc == CAIRN_EXISTS)
+            cairn_overflow_free(txn, overflow, stored);
+        return rc;
+    }
+    if (out.split) {
+        cairn_page *nr;
+        rc = cairn_txn_alloc(txn, &nr);
+        if (rc != CAIRN_OK) {
+            free(out.sep);
+            return rc;
+        }
+        node_init(nr->data, CAIRN_PAGE_INTERIOR, psize);
+        node_set_rightmost(nr->data, out.right);
+        rc = node_insert_interior(nr->data, psize, 0, out.sep, out.sep_len,
+                                  *rootp);
+        cairn_pager_mark_dirty(p, nr);
+        *rootp = nr->pgno;
+        cairn_pager_unref(p, nr);
+        free(out.sep);
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* deletion (prunes fully-emptied nodes and collapses the root)       */
+/* ------------------------------------------------------------------ */
+
+/* A node is "drained" when it can no longer route to any entry: a leaf with no
+ * cells, or an interior node with no separators and no rightmost child. */
+static bool node_drained(const uint8_t *d) {
+    if (node_is_leaf(d))
+        return node_ncells(d) == 0;
+    return node_ncells(d) == 0 && node_rightmost(d) == 0;
+}
+
+static cairn_rc del_rec(cairn_txn *txn, uint32_t pgno, const void *key,
+                        uint32_t klen, bool *drained) {
+    cairn_pager *p = &txn->db->pager;
+    uint32_t psize = p->page_size;
+    *drained = false;
+
+    cairn_page *pg;
+    cairn_rc rc = cairn_txn_page(txn, pgno, &pg);
+    if (rc != CAIRN_OK)
+        return rc;
+    uint8_t *d = pg->data;
+
+    if (node_type(d) == CAIRN_PAGE_LEAF) {
+        int idx;
+        bool found;
+        rc = node_search(d, psize, key, klen, &idx, &found);
+        if (rc != CAIRN_OK || !found) {
+            cairn_pager_unref(p, pg);
+            return rc == CAIRN_OK ? CAIRN_NOTFOUND : rc;
+        }
+        leaf_cell c;
+        rc = node_get_leaf(d, psize, idx, &c);
+        if (rc != CAIRN_OK) {
+            cairn_pager_unref(p, pg);
+            return rc;
+        }
+        uint32_t ov = 0;
+        uint64_t vl = 0;
+        bool had_ovf = !(c.flags & CELL_FLAG_INLINE);
+        if (had_ovf) {
+            ov = c.overflow;
+            vl = c.stored_len;
+        }
+        node_delete(d, psize, idx);
+        cairn_pager_mark_dirty(p, pg);
+        *drained = node_drained(d);
+        cairn_pager_unref(p, pg);
+        if (had_ovf)
+            cairn_overflow_free(txn, ov, vl);
+        return CAIRN_OK;
+    }
+
+    if (node_type(d) != CAIRN_PAGE_INTERIOR) {
+        cairn_pager_unref(p, pg);
+        return CAIRN_CORRUPT;
+    }
+
+    int idx;
+    bool found;
+    rc = node_search(d, psize, key, klen, &idx, &found);
+    if (rc != CAIRN_OK) {
+        cairn_pager_unref(p, pg);
+        return rc;
+    }
+    int child_idx = found ? idx + 1 : idx;
+    uint32_t child;
+    rc = interior_child(d, psize, child_idx, &child);
+    if (rc != CAIRN_OK) {
+        cairn_pager_unref(p, pg);
+        return rc;
+    }
+    if (child < CAIRN_FIRST_DATA_PAGE || child >= p->page_count) {
+        cairn_pager_unref(p, pg);
+        return CAIRN_CORRUPT;
+    }
+
+    bool child_drained;
+    rc = del_rec(txn, child, key, klen, &child_drained);
+    if (rc != CAIRN_OK) {
+        cairn_pager_unref(p, pg);
+        return rc;
+    }
+
+    if (child_drained) {
+        int n = node_ncells(d);
+        if (child_idx < n) {
+            /* cell[child_idx] holds the drained child as its left child */
+            node_delete(d, psize, child_idx);
+        } else if (n > 0) {
+            /* the drained child is the rightmost; promote the previous one */
+            interior_cell prev;
+            rc = node_get_interior(d, psize, n - 1, &prev);
+            if (rc != CAIRN_OK) {
+                cairn_pager_unref(p, pg);
+                return rc;
+            }
+            node_delete(d, psize, n - 1);
+            node_set_rightmost(d, prev.child);
+        } else {
+            /* the only child is gone */
+            node_set_rightmost(d, 0);
+        }
+        cairn_pager_mark_dirty(p, pg);
+        cairn_txn_free(txn, child);
+    }
+
+    *drained = node_drained(d);
+    cairn_pager_unref(p, pg);
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_btree_del(cairn_txn *txn, uint32_t *rootp, const void *key,
+                         uint32_t key_len) {
+    if (txn->read_only)
+        return CAIRN_READONLY;
+    cairn_pager *p = &txn->db->pager;
+    if (*rootp == 0)
+        return CAIRN_NOTFOUND;
+
+    bool drained;
+    cairn_rc rc = del_rec(txn, *rootp, key, key_len, &drained);
+    if (rc != CAIRN_OK)
+        return rc;
+
+    if (drained) {
+        cairn_txn_free(txn, *rootp);
+        *rootp = 0;
+        return CAIRN_OK;
+    }
+
+    /* collapse chains of single-child interior roots */
+    for (;;) {
+        cairn_page *pg;
+        if (cairn_txn_page(txn, *rootp, &pg) != CAIRN_OK)
+            break;
+        if (node_type(pg->data) == CAIRN_PAGE_INTERIOR &&
+            node_ncells(pg->data) == 0) {
+            uint32_t only = node_rightmost(pg->data);
+            cairn_pager_unref(p, pg);
+            if (only < CAIRN_FIRST_DATA_PAGE || only >= p->page_count)
+                break;
+            uint32_t old = *rootp;
+            *rootp = only;
+            cairn_txn_free(txn, old);
+        } else {
+            cairn_pager_unref(p, pg);
+            break;
+        }
+    }
+    return CAIRN_OK;
+}
