@@ -72,3 +72,77 @@ static void test_inline_overflow_transition(void) {
 }
 
 static void test_empty_and_binary(void) {
+    char path[64];
+    cairn_db *db = open_tmp(path);
+    cairn_txn *t;
+    cairn_txn_begin(db, 0, &t);
+
+    cairn_val empty = {"", 0};
+    assert(cairn_put(t, S("empty"), empty, 0) == CAIRN_OK);
+    cairn_val g;
+    assert(cairn_get(t, S("empty"), &g) == CAIRN_OK);
+    assert(g.size == 0);
+
+    /* keys and values containing embedded NUL bytes */
+    const char kb[5] = {'a', 0, 'b', 0, 'c'};
+    const char vb[4] = {0, 1, 0, 2};
+    cairn_val k = {kb, 5}, v = {vb, 4};
+    assert(cairn_put(t, k, v, 0) == CAIRN_OK);
+    assert(cairn_get(t, k, &g) == CAIRN_OK);
+    assert(g.size == 4 && memcmp(g.data, vb, 4) == 0);
+
+    cairn_txn_commit(t);
+    cairn_close(db);
+    unlink(path);
+}
+
+static void test_missing_and_limits(void) {
+    char path[64];
+    cairn_db *db = open_tmp(path);
+    cairn_txn *t;
+    cairn_txn_begin(db, 0, &t);
+
+    cairn_val g;
+    assert(cairn_get(t, S("nope"), &g) == CAIRN_NOTFOUND);
+    assert(cairn_del(t, S("nope")) == CAIRN_NOTFOUND);
+
+    /* a key larger than a quarter page is rejected */
+    char *huge = malloc(4000);
+    memset(huge, 'k', 4000);
+    cairn_val hk = {huge, 4000};
+    assert(cairn_put(t, hk, S("v"), 0) == CAIRN_INVAL);
+    free(huge);
+
+    cairn_txn_commit(t);
+    cairn_close(db);
+    unlink(path);
+}
+
+static void test_abort(void) {
+    char path[64];
+    cairn_db *db = open_tmp(path);
+
+    cairn_txn *t;
+    cairn_txn_begin(db, 0, &t);
+    assert(cairn_put(t, S("ghost"), S("data"), 0) == CAIRN_OK);
+    cairn_val g;
+    assert(cairn_get(t, S("ghost"), &g) == CAIRN_OK); /* read-your-writes */
+    cairn_txn_abort(t);
+
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
+    assert(cairn_get(t, S("ghost"), &g) == CAIRN_NOTFOUND);
+    cairn_txn_commit(t);
+
+    cairn_close(db);
+    unlink(path);
+}
+
+int main(void) {
+    test_overwrite_and_nooverwrite();
+    test_inline_overflow_transition();
+    test_empty_and_binary();
+    test_missing_and_limits();
+    test_abort();
+    printf("test_kv: OK\n");
+    return 0;
+}
