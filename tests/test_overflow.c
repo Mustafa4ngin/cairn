@@ -60,3 +60,65 @@ int main(void) {
         sprintf(k, "size%d", i);
         cairn_val got;
         assert(cairn_get(t, S(k), &got) == CAIRN_OK);
+        assert(got.size == sizes[i]);
+        uint8_t *b = malloc(sizes[i]);
+        fill(b, sizes[i], i);
+        assert(memcmp(got.data, b, sizes[i]) == 0);
+        free(b);
+    }
+    cairn_txn_commit(t);
+
+    /* many medium chains, then overwrite half with a different size */
+    cairn_txn_begin(db, 0, &t);
+    for (int i = 0; i < 200; i++) {
+        uint8_t b[6000];
+        fill(b, sizeof(b), i);
+        char k[16];
+        sprintf(k, "m%04d", i);
+        cairn_val key = {k, strlen(k)}, val = {b, sizeof(b)};
+        assert(cairn_put(t, key, val, 0) == CAIRN_OK);
+    }
+    for (int i = 0; i < 200; i += 2) {
+        uint8_t b[3000];
+        fill(b, sizeof(b), i + 1000);
+        char k[16];
+        sprintf(k, "m%04d", i);
+        cairn_val key = {k, strlen(k)}, val = {b, sizeof(b)};
+        assert(cairn_put(t, key, val, 0) == CAIRN_OK);
+    }
+    cairn_txn_commit(t);
+
+    /* delete the odd ones, reopen, verify the rest */
+    cairn_txn_begin(db, 0, &t);
+    for (int i = 1; i < 200; i += 2) {
+        char k[16];
+        sprintf(k, "m%04d", i);
+        assert(cairn_del(t, S(k)) == CAIRN_OK);
+    }
+    cairn_txn_commit(t);
+    cairn_close(db);
+
+    assert(cairn_open(path, 0, NULL, &db) == CAIRN_OK);
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
+    for (int i = 0; i < 200; i++) {
+        char k[16];
+        sprintf(k, "m%04d", i);
+        cairn_val got;
+        cairn_rc rc = cairn_get(t, S(k), &got);
+        if (i % 2 == 1) {
+            assert(rc == CAIRN_NOTFOUND);
+        } else {
+            assert(rc == CAIRN_OK);
+            assert(got.size == 3000);
+            uint8_t b[3000];
+            fill(b, sizeof(b), i + 1000);
+            assert(memcmp(got.data, b, 3000) == 0);
+        }
+    }
+    cairn_txn_commit(t);
+    cairn_close(db);
+    unlink(path);
+
+    printf("test_overflow: OK\n");
+    return 0;
+}
