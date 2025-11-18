@@ -108,3 +108,113 @@ static cairn_rc descend_leftmost(cairn_cursor *cur, uint32_t pgno) {
             return rc;
         pgno = child;
     }
+}
+
+static cairn_rc descend_rightmost(cairn_cursor *cur, uint32_t pgno) {
+    for (;;) {
+        cairn_rc rc = push_frame(cur, pgno, 0);
+        if (rc != CAIRN_OK)
+            return rc;
+        uint8_t *d = cur->stack[cur->depth - 1].page->data;
+        int n = node_ncells(d);
+        if (node_type(d) == CAIRN_PAGE_LEAF) {
+            cur->stack[cur->depth - 1].index = n - 1;
+            return CAIRN_OK;
+        }
+        if (node_type(d) != CAIRN_PAGE_INTERIOR)
+            return CAIRN_CORRUPT;
+        cur->stack[cur->depth - 1].index = n; /* rightmost child */
+        uint32_t child;
+        rc = child_at(cur, d, n, &child);
+        if (rc != CAIRN_OK)
+            return rc;
+        pgno = child;
+    }
+}
+
+/* Land on the first live entry at or after the current leaf position, crossing
+ * to following leaves as needed. */
+static cairn_rc settle_forward(cairn_cursor *cur) {
+    for (;;) {
+        cairn_cursor_frame *f = &cur->stack[cur->depth - 1];
+        if (f->index < node_ncells(f->page->data)) {
+            cur->valid = true;
+            return CAIRN_OK;
+        }
+        pop_frame(cur); /* leaf exhausted */
+        bool moved = false;
+        while (cur->depth > 0) {
+            cairn_cursor_frame *p = &cur->stack[cur->depth - 1];
+            int n = node_ncells(p->page->data);
+            if (p->index < n) {
+                p->index++;
+                uint32_t child;
+                cairn_rc rc = child_at(cur, p->page->data, p->index, &child);
+                if (rc != CAIRN_OK)
+                    return rc;
+                rc = descend_leftmost(cur, child);
+                if (rc != CAIRN_OK)
+                    return rc;
+                moved = true;
+                break;
+            }
+            pop_frame(cur);
+        }
+        if (!moved) {
+            cur->valid = false;
+            return CAIRN_NOTFOUND;
+        }
+    }
+}
+
+static cairn_rc settle_backward(cairn_cursor *cur) {
+    for (;;) {
+        cairn_cursor_frame *f = &cur->stack[cur->depth - 1];
+        if (f->index >= 0 && f->index < node_ncells(f->page->data)) {
+            cur->valid = true;
+            return CAIRN_OK;
+        }
+        pop_frame(cur);
+        bool moved = false;
+        while (cur->depth > 0) {
+            cairn_cursor_frame *p = &cur->stack[cur->depth - 1];
+            if (p->index > 0) {
+                p->index--;
+                uint32_t child;
+                cairn_rc rc = child_at(cur, p->page->data, p->index, &child);
+                if (rc != CAIRN_OK)
+                    return rc;
+                rc = descend_rightmost(cur, child);
+                if (rc != CAIRN_OK)
+                    return rc;
+                moved = true;
+                break;
+            }
+            pop_frame(cur);
+        }
+        if (!moved) {
+            cur->valid = false;
+            return CAIRN_NOTFOUND;
+        }
+    }
+}
+
+static cairn_rc read_current(cairn_cursor *cur, cairn_val *key, cairn_val *val) {
+    cairn_cursor_frame *f = &cur->stack[cur->depth - 1];
+    uint32_t psize = cur_psize(cur);
+    leaf_cell c;
+    cairn_rc rc = node_get_leaf(f->page->data, psize, f->index, &c);
+    if (rc != CAIRN_OK)
+        return rc;
+    if (key) {
+        key->data = c.key;
+        key->size = c.key_len;
+    }
+    if (val) {
+        if (c.flags & CELL_FLAG_INLINE) {
+            val->data = c.inline_val;
+            val->size = (size_t)c.val_len;
+        } else {
+            rc = cairn_value_materialize(cur->txn, &c, val);
+            if (rc != CAIRN_OK)
+                return rc;
