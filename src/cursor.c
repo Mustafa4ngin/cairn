@@ -218,3 +218,112 @@ static cairn_rc read_current(cairn_cursor *cur, cairn_val *key, cairn_val *val) 
             rc = cairn_value_materialize(cur->txn, &c, val);
             if (rc != CAIRN_OK)
                 return rc;
+        }
+    }
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_cursor_first(cairn_cursor *cur, cairn_val *key, cairn_val *val) {
+    if (!cur)
+        return CAIRN_INVAL;
+    cursor_clear(cur);
+    if (cur->root == 0)
+        return CAIRN_NOTFOUND;
+    cairn_rc rc = descend_leftmost(cur, cur->root);
+    if (rc != CAIRN_OK) {
+        cursor_clear(cur);
+        return rc;
+    }
+    rc = settle_forward(cur);
+    if (rc != CAIRN_OK)
+        return rc;
+    return read_current(cur, key, val);
+}
+
+cairn_rc cairn_cursor_last(cairn_cursor *cur, cairn_val *key, cairn_val *val) {
+    if (!cur)
+        return CAIRN_INVAL;
+    cursor_clear(cur);
+    if (cur->root == 0)
+        return CAIRN_NOTFOUND;
+    cairn_rc rc = descend_rightmost(cur, cur->root);
+    if (rc != CAIRN_OK) {
+        cursor_clear(cur);
+        return rc;
+    }
+    rc = settle_backward(cur);
+    if (rc != CAIRN_OK)
+        return rc;
+    return read_current(cur, key, val);
+}
+
+cairn_rc cairn_cursor_next(cairn_cursor *cur, cairn_val *key, cairn_val *val) {
+    if (!cur)
+        return CAIRN_INVAL;
+    if (!cur->valid || cur->depth == 0)
+        return CAIRN_NOTFOUND;
+    cur->stack[cur->depth - 1].index++;
+    cairn_rc rc = settle_forward(cur);
+    if (rc != CAIRN_OK)
+        return rc;
+    return read_current(cur, key, val);
+}
+
+cairn_rc cairn_cursor_prev(cairn_cursor *cur, cairn_val *key, cairn_val *val) {
+    if (!cur)
+        return CAIRN_INVAL;
+    if (!cur->valid || cur->depth == 0)
+        return CAIRN_NOTFOUND;
+    cur->stack[cur->depth - 1].index--;
+    cairn_rc rc = settle_backward(cur);
+    if (rc != CAIRN_OK)
+        return rc;
+    return read_current(cur, key, val);
+}
+
+cairn_rc cairn_cursor_seek(cairn_cursor *cur, cairn_val key, cairn_val *key_out,
+                           cairn_val *val_out) {
+    if (!cur)
+        return CAIRN_INVAL;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    cursor_clear(cur);
+    if (cur->root == 0)
+        return CAIRN_NOTFOUND;
+
+    uint32_t psize = cur_psize(cur);
+    uint32_t pgno = cur->root;
+    for (;;) {
+        cairn_rc rc = push_frame(cur, pgno, 0);
+        if (rc != CAIRN_OK) {
+            cursor_clear(cur);
+            return rc;
+        }
+        uint8_t *d = cur->stack[cur->depth - 1].page->data;
+        int idx;
+        bool found;
+        rc = node_search(d, psize, key.data, (uint32_t)key.size, &idx, &found);
+        if (rc != CAIRN_OK) {
+            cursor_clear(cur);
+            return rc;
+        }
+        if (node_type(d) == CAIRN_PAGE_LEAF) {
+            cur->stack[cur->depth - 1].index = idx;
+            break;
+        }
+        int child_idx = found ? idx + 1 : idx;
+        cur->stack[cur->depth - 1].index = child_idx;
+        uint32_t child;
+        rc = child_at(cur, d, child_idx, &child);
+        if (rc != CAIRN_OK) {
+            cursor_clear(cur);
+            return rc;
+        }
+        pgno = child;
+    }
+
+    cairn_rc rc = settle_forward(cur);
+    if (rc != CAIRN_OK)
+        return rc;
+    return read_current(cur, key_out, val_out);
+}
