@@ -106,3 +106,110 @@ cairn_rc cairn_wal_replay(const uint8_t *data, size_t len,
 /* ------------------------------------------------------------------ */
 /* file recovery                                                      */
 /* ------------------------------------------------------------------ */
+
+static cairn_rc apply_to_pager(void *ctx, uint32_t pgno, const uint8_t *page,
+                               uint32_t page_size) {
+    cairn_pager *p = ctx;
+    if (page_size != p->page_size)
+        return CAIRN_CORRUPT;
+    if (pgno >= p->page_count)
+        p->page_count = pgno + 1; /* WAL may extend the file */
+    return cairn_pager_write_raw(p, pgno, page);
+}
+
+cairn_rc cairn_wal_recover_file(cairn_pager *p, const char *wal_path) {
+    int fd = open(wal_path, O_RDONLY);
+    if (fd < 0)
+        return CAIRN_OK; /* no log -> nothing to do */
+
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size <= 0) {
+        close(fd);
+        unlink(wal_path);
+        return CAIRN_OK;
+    }
+    uint8_t *buf = malloc((size_t)size);
+    if (!buf) {
+        close(fd);
+        return CAIRN_NOMEM;
+    }
+    size_t got = 0;
+    while (got < (size_t)size) {
+        ssize_t n = pread(fd, buf + got, (size_t)size - got, (off_t)got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+
+    cairn_rc rc = cairn_wal_replay(buf, got, apply_to_pager, p);
+    free(buf);
+    if (rc == CAIRN_OK) {
+        fsync(p->fd);
+        unlink(wal_path);
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* writer                                                             */
+/* ------------------------------------------------------------------ */
+
+static cairn_rc write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = buf;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0)
+            return CAIRN_IOERR;
+        p += n;
+        len -= (size_t)n;
+    }
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_wal_writer_open(cairn_wal_writer *w, const char *path,
+                               uint32_t page_size, uint64_t salt) {
+    w->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (w->fd < 0)
+        return CAIRN_IOERR;
+    w->page_size = page_size;
+    w->salt = salt;
+    w->frames = 0;
+
+    uint8_t hdr[CAIRN_WAL_HDR_SIZE];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr + WAL_OFF_MAGIC, CAIRN_WAL_MAGIC, CAIRN_WAL_MAGIC_LEN);
+    cairn_put_u32(hdr + WAL_OFF_VERSION, CAIRN_WAL_VERSION);
+    cairn_put_u32(hdr + WAL_OFF_PAGE_SIZE, page_size);
+    cairn_put_u64(hdr + WAL_OFF_SALT, salt);
+    cairn_put_u32(hdr + WAL_OFF_FRAME_COUNT, 0);
+    cairn_put_u32(hdr + WAL_OFF_HDR_CRC, cairn_crc32(0, hdr, WAL_OFF_HDR_CRC));
+    return write_all(w->fd, hdr, sizeof(hdr));
+}
+
+cairn_rc cairn_wal_writer_frame(cairn_wal_writer *w, uint32_t pgno,
+                                const uint8_t *page, int commit) {
+    uint8_t fh[CAIRN_WAL_FRAME_HDR];
+    memset(fh, 0, sizeof(fh));
+    cairn_put_u32(fh + WFR_OFF_PGNO, pgno);
+    cairn_put_u32(fh + WFR_OFF_COMMIT, commit ? 1u : 0u);
+    cairn_put_u64(fh + WFR_OFF_SALT, w->salt);
+    cairn_put_u32(fh + WFR_OFF_PAGE_CRC, cairn_crc32(0, page, w->page_size));
+    cairn_put_u32(fh + WFR_OFF_HDR_CRC, cairn_crc32(0, fh, WFR_OFF_HDR_CRC));
+    cairn_rc rc = write_all(w->fd, fh, sizeof(fh));
+    if (rc != CAIRN_OK)
+        return rc;
+    rc = write_all(w->fd, page, w->page_size);
+    if (rc == CAIRN_OK)
+        w->frames++;
+    return rc;
+}
+
+cairn_rc cairn_wal_writer_close(cairn_wal_writer *w) {
+    if (w->fd < 0)
+        return CAIRN_OK;
+    fsync(w->fd);
+    int rc = close(w->fd);
+    w->fd = -1;
+    return rc == 0 ? CAIRN_OK : CAIRN_IOERR;
+}
