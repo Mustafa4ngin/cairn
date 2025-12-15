@@ -81,3 +81,85 @@ static void test_no_commit(void) {
     strcpy(path, "/tmp/cairn-wal-XXXXXX");
     int fd = mkstemp(path);
     close(fd);
+    build_wal(path, 0); /* no frame flagged commit */
+
+    size_t len;
+    uint8_t *buf = slurp(path, &len);
+    recorder r = {{0}, 0};
+    assert(cairn_wal_replay(buf, len, record, &r) == CAIRN_OK);
+    assert(r.n == 0); /* nothing durable */
+    free(buf);
+    unlink(path);
+}
+
+static void test_torn_header(void) {
+    char path[64];
+    strcpy(path, "/tmp/cairn-wal-XXXXXX");
+    int fd = mkstemp(path);
+    close(fd);
+    build_wal(path, 1);
+
+    size_t len;
+    uint8_t *buf = slurp(path, &len);
+    /* corrupt the first frame's page image so its CRC fails; replay must stop
+     * at the very first frame and apply nothing */
+    buf[CAIRN_WAL_HDR_SIZE + CAIRN_WAL_FRAME_HDR + 3] ^= 0xFF;
+    recorder r = {{0}, 0};
+    assert(cairn_wal_replay(buf, len, record, &r) == CAIRN_OK);
+    assert(r.n == 0);
+    free(buf);
+    unlink(path);
+}
+
+static void test_bad_magic(void) {
+    uint8_t junk[CAIRN_WAL_HDR_SIZE + 16];
+    memset(junk, 0, sizeof(junk));
+    recorder r = {{0}, 0};
+    assert(cairn_wal_replay(junk, sizeof(junk), record, &r) == CAIRN_CORRUPT);
+    assert(cairn_wal_replay(junk, 4, record, &r) == CAIRN_CORRUPT); /* short */
+}
+
+static void test_recover_file(void) {
+    /* a small backing file of zeroed pages */
+    char db[64];
+    strcpy(db, "/tmp/cairn-walrec-XXXXXX");
+    int fd = mkstemp(db);
+    assert(ftruncate(fd, PS * 8) == 0);
+
+    char wal[80];
+    snprintf(wal, sizeof(wal), "%s-wal", db);
+    cairn_wal_writer w;
+    assert(cairn_wal_writer_open(&w, wal, PS, 0x99ull) == CAIRN_OK);
+    uint8_t page[PS];
+    fill(page, 3);
+    assert(cairn_wal_writer_frame(&w, 3, page, 1) == CAIRN_OK);
+    assert(cairn_wal_writer_close(&w) == CAIRN_OK);
+
+    cairn_pager p;
+    assert(cairn_pager_open(&p, fd, PS, 8, false, 16) == CAIRN_OK);
+    assert(cairn_wal_recover_file(&p, wal) == CAIRN_OK);
+
+    cairn_page *pg;
+    assert(cairn_pager_get(&p, 3, &pg) == CAIRN_OK);
+    uint8_t expect[PS];
+    fill(expect, 3);
+    assert(memcmp(pg->data, expect, PS) == 0);
+    cairn_pager_unref(&p, pg);
+
+    /* the log is removed after a successful recovery */
+    assert(access(wal, F_OK) != 0);
+
+    cairn_pager_close(&p);
+    close(fd);
+    unlink(db);
+}
+
+int main(void) {
+    test_roundtrip();
+    test_no_commit();
+    test_torn_header();
+    test_bad_magic();
+    test_recover_file();
+    printf("test_wal: OK\n");
+    return 0;
+}
