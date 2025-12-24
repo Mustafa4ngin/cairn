@@ -126,3 +126,132 @@ cairn_rc cairn_open(const char *path, int flags, const cairn_options *opts,
         rc = cairn_meta_load(db);
         if (rc != CAIRN_OK) {
             close(fd);
+            free(db);
+            return rc;
+        }
+        ps = db->working.page_size;
+        uint64_t actual = (uint64_t)st.st_size / ps;
+        if (actual < CAIRN_FIRST_DATA_PAGE) {
+            close(fd);
+            free(db);
+            return CAIRN_CORRUPT;
+        }
+        page_count = actual;
+    }
+
+    rc = cairn_pager_open(&db->pager, fd, ps, page_count, read_only,
+                          db->opts.cache_pages);
+    if (rc != CAIRN_OK) {
+        close(fd);
+        free(db);
+        return rc;
+    }
+
+    db->path = strdup(path);
+
+    /* Recover any write-ahead log left by a crash before reuse. */
+    if (!read_only && !(flags & CAIRN_NOWAL)) {
+        char *wp = wal_path(path);
+        if (wp) {
+            if (cairn_wal_recover_file(&db->pager, wp) == CAIRN_OK)
+                cairn_meta_load(db); /* pick up the recovered root */
+            free(wp);
+        }
+    }
+
+    *out = db;
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_close(cairn_db *db) {
+    if (!db)
+        return CAIRN_INVAL;
+    cairn_pager_flush(&db->pager);
+    cairn_pager_close(&db->pager);
+    if (db->pager.fd >= 0)
+        close(db->pager.fd);
+    free(db->path);
+    free(db);
+    return CAIRN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* transactions                                                       */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_txn_begin(cairn_db *db, int flags, cairn_txn **out) {
+    if (!db || !out)
+        return CAIRN_INVAL;
+    bool read_only =
+        (flags & CAIRN_TXN_RDONLY) != 0 || (db->flags & CAIRN_RDONLY) != 0;
+
+    if (!read_only && db->write_txn)
+        return CAIRN_BUSY;
+
+    cairn_txn *txn = calloc(1, sizeof(*txn));
+    if (!txn)
+        return CAIRN_NOMEM;
+    txn->db = db;
+    txn->read_only = read_only;
+    txn->snapshot = db->working;
+    txn->root = db->working.root;
+    txn->catalog_root = db->working.catalog_root;
+    txn->freelist_head = db->working.freelist_head;
+    txn->freelist_count = db->working.freelist_count;
+    txn->txn_id = db->working.txn_id + 1;
+
+    if (read_only)
+        db->reader_count++;
+    else
+        db->write_txn = txn;
+
+    *out = txn;
+    return CAIRN_OK;
+}
+
+static void txn_finish(cairn_txn *txn) {
+    while (txn->cursors)
+        cairn_cursor_close(txn->cursors);
+    free(txn->value_buf);
+    free(txn);
+}
+
+/* Build "<path>-wal"; caller frees. */
+static char *wal_path(const char *path) {
+    size_t n = strlen(path);
+    char *w = malloc(n + 5);
+    if (!w)
+        return NULL;
+    memcpy(w, path, n);
+    memcpy(w + n, "-wal", 5);
+    return w;
+}
+
+/*
+ * Durable commit through the write-ahead log: every dirty page plus the new
+ * meta image is appended to the WAL and flushed; only then are the pages
+ * checkpointed into the main file and the WAL removed. A crash before the WAL
+ * is fully written discards the txn; a crash after it but before the checkpoint
+ * completes is repaired by replaying the WAL on the next open.
+ */
+static cairn_rc commit_with_wal(cairn_db *db, const cairn_meta *m) {
+    cairn_pager *p = &db->pager;
+    uint32_t ps = p->page_size;
+    int target = 1 - db->live;
+
+    char *wp = wal_path(db->path);
+    if (!wp)
+        return CAIRN_NOMEM;
+    uint8_t *mp = malloc(ps);
+    if (!mp) {
+        free(wp);
+        return CAIRN_NOMEM;
+    }
+    cairn_meta_serialize(m, mp, ps);
+
+    cairn_wal_writer w;
+    cairn_rc rc = cairn_wal_writer_open(&w, wp, ps, m->txn_id);
+    if (rc != CAIRN_OK)
+        goto out;
+
+    for (cairn_page *pg = p->lru_head; pg; pg = pg->lru_next) {
