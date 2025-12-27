@@ -255,3 +255,131 @@ static cairn_rc commit_with_wal(cairn_db *db, const cairn_meta *m) {
         goto out;
 
     for (cairn_page *pg = p->lru_head; pg; pg = pg->lru_next) {
+        if (pg->dirty) {
+            rc = cairn_wal_writer_frame(&w, pg->pgno, pg->data, 0);
+            if (rc != CAIRN_OK) {
+                cairn_wal_writer_close(&w);
+                goto out;
+            }
+        }
+    }
+    rc = cairn_wal_writer_frame(&w, (uint32_t)target, mp, 1); /* commit marker */
+    if (rc != CAIRN_OK) {
+        cairn_wal_writer_close(&w);
+        goto out;
+    }
+    rc = cairn_wal_writer_close(&w); /* fsyncs the log */
+    if (rc != CAIRN_OK)
+        goto out;
+
+    /* checkpoint: data pages then the meta slot, then drop the log */
+    rc = cairn_pager_flush(p);
+    if (rc != CAIRN_OK)
+        goto out;
+    rc = cairn_pager_write_raw(p, (uint32_t)target, mp);
+    if (rc != CAIRN_OK)
+        goto out;
+    if (!(db->flags & CAIRN_NOSYNC) && fsync(p->fd) != 0) {
+        rc = CAIRN_IOERR;
+        goto out;
+    }
+    unlink(wp);
+
+    db->meta[target] = *m;
+    db->live = target;
+    db->working = *m;
+    rc = CAIRN_OK;
+
+out:
+    free(mp);
+    free(wp);
+    return rc;
+}
+
+cairn_rc cairn_txn_commit(cairn_txn *txn) {
+    if (!txn || txn->done)
+        return CAIRN_INVAL;
+    cairn_db *db = txn->db;
+    cairn_rc rc = CAIRN_OK;
+
+    if (!txn->read_only) {
+        cairn_meta m;
+        memset(&m, 0, sizeof(m));
+        m.version = CAIRN_FORMAT_VERSION;
+        m.page_size = db->pager.page_size;
+        m.flags = txn->snapshot.flags;
+        m.page_count = db->pager.page_count;
+        m.root = txn->root;
+        m.catalog_root = txn->catalog_root;
+        m.freelist_head = txn->freelist_head;
+        m.freelist_count = txn->freelist_count;
+        m.txn_id = txn->txn_id;
+
+        if (db->flags & CAIRN_NOWAL) {
+            if (db->flags & CAIRN_NOSYNC)
+                rc = cairn_pager_flush(&db->pager);
+            else
+                rc = cairn_pager_sync(&db->pager);
+            if (rc == CAIRN_OK)
+                rc = cairn_meta_commit(db, &m);
+        } else {
+            rc = commit_with_wal(db, &m);
+        }
+        if (rc != CAIRN_OK)
+            return rc;
+        db->write_txn = NULL;
+    } else if (db->reader_count) {
+        db->reader_count--;
+    }
+
+    txn->done = true;
+    txn_finish(txn);
+    return rc;
+}
+
+void cairn_txn_abort(cairn_txn *txn) {
+    if (!txn || txn->done)
+        return;
+    cairn_db *db = txn->db;
+    if (!txn->read_only) {
+        cairn_pager_rollback(&db->pager, txn->snapshot.page_count);
+        db->write_txn = NULL;
+    } else if (db->reader_count) {
+        db->reader_count--;
+    }
+    txn->done = true;
+    txn_finish(txn);
+}
+
+/* ------------------------------------------------------------------ */
+/* point operations                                                   */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_get(cairn_txn *txn, cairn_val key, cairn_val *out) {
+    if (!txn || txn->done || !out)
+        return CAIRN_INVAL;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    return cairn_btree_get(txn, txn->root, key.data, (uint32_t)key.size, out);
+}
+
+cairn_rc cairn_put(cairn_txn *txn, cairn_val key, cairn_val val, int flags) {
+    if (!txn || txn->done)
+        return CAIRN_INVAL;
+    if (txn->read_only)
+        return CAIRN_READONLY;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    return cairn_btree_put(txn, &txn->root, key.data, (uint32_t)key.size,
+                           val.data, val.size, flags);
+}
+
+cairn_rc cairn_del(cairn_txn *txn, cairn_val key) {
+    if (!txn || txn->done)
+        return CAIRN_INVAL;
+    if (txn->read_only)
+        return CAIRN_READONLY;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    return cairn_btree_del(txn, &txn->root, key.data, (uint32_t)key.size);
+}
