@@ -68,3 +68,72 @@ static void verify(cairn_db *db) {
 
     /* ordered scan must visit exactly the live keys, ascending */
     cairn_cursor *c;
+    cairn_cursor_open(t, &c);
+    cairn_val k, v;
+    int seen = 0, expect = 0;
+    for (cairn_rc rc = cairn_cursor_first(c, &k, &v); rc == CAIRN_OK;
+         rc = cairn_cursor_next(c, &k, &v)) {
+        while (expect < K && !present[expect])
+            expect++;
+        assert(expect < K);
+        key_of(expect, kbuf);
+        assert(k.size == strlen(kbuf) && memcmp(k.data, kbuf, k.size) == 0);
+        expect++;
+        seen++;
+    }
+    assert(seen == live);
+    cairn_cursor_close(c);
+    cairn_txn_commit(t);
+}
+
+int main(void) {
+    char path[64];
+    strcpy(path, "/tmp/cairn-stress-XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    unlink(path);
+
+    cairn_options o = {0};
+    o.page_size = 512;
+    cairn_db *db;
+    assert(cairn_open(path, CAIRN_CREATE | CAIRN_EXCL, &o, &db) == CAIRN_OK);
+
+    srand(20240611u);
+    unsigned counter = 0;
+    char vbuf[MAXVAL];
+
+    for (int b = 0; b < NBATCH; b++) {
+        cairn_txn *t;
+        assert(cairn_txn_begin(db, 0, &t) == CAIRN_OK);
+        for (int op = 0; op < BATCH; op++) {
+            int i = rand() % K;
+            char kbuf[16];
+            key_of(i, kbuf);
+            if (rand() % 3 == 2) {
+                cairn_rc rc = cairn_del(t, S(kbuf));
+                assert(rc == CAIRN_OK || rc == CAIRN_NOTFOUND);
+                present[i] = 0;
+            } else {
+                unsigned seed = ++counter;
+                int big = (rand() % 20 == 0);
+                size_t len = val_of(i, seed, big, vbuf);
+                cairn_val key = {kbuf, strlen(kbuf)}, val = {vbuf, len};
+                assert(cairn_put(t, key, val, 0) == CAIRN_OK);
+                present[i] = 1;
+                vseed[i] = seed;
+                vbig[i] = big;
+            }
+        }
+        assert(cairn_txn_commit(t) == CAIRN_OK);
+
+        verify(db);
+        if (b % REOPEN_EVERY == REOPEN_EVERY - 1)
+            db = reopen(db, path);
+    }
+
+    cairn_close(db);
+    unlink(path);
+    printf("test_stress: OK (%d ops over %d batches)\n", BATCH * NBATCH, NBATCH);
+    return 0;
+}
