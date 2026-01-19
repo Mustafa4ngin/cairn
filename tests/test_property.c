@@ -59,3 +59,63 @@ int main(void) {
     srand(424242u);
     unsigned counter = 0;
     char vb[32];
+
+    for (int b = 0; b < NBATCH; b++) {
+        cairn_txn *t;
+        cairn_txn_begin(db, 0, &t);
+        for (int op = 0; op < BATCH; op++) {
+            int i = rand() % K;
+            char kb[16];
+            keyof(i, kb);
+            if (rand() % 3 == 0) {
+                cairn_del(t, S(kb));
+                present[i] = 0;
+            } else {
+                unsigned s = ++counter;
+                size_t n = valof(i, s, vb);
+                cairn_val key = {kb, strlen(kb)}, val = {vb, n};
+                assert(cairn_put(t, key, val, 0) == CAIRN_OK);
+                present[i] = 1;
+                vseed[i] = s;
+            }
+        }
+        cairn_txn_commit(t);
+        verify(db);
+
+        if (b % 5 == 4) {
+            cairn_close(db);
+            assert(cairn_open(path, 0, NULL, &db) == CAIRN_OK);
+            verify(db);
+        }
+        if (b % 7 == 6) {
+            /* archive round-trip into a fresh database, verify the model */
+            snprintf(arc, sizeof(arc), "%s.arc", path);
+            unlink(arc);
+            assert(cairn_archive_dump(db, arc) == CAIRN_OK);
+            snprintf(path2, sizeof(path2), "%s.copy", path);
+            unlink(path2);
+            cairn_db *fresh;
+            assert(cairn_open(path2, CAIRN_CREATE | CAIRN_EXCL, NULL, &fresh) ==
+                   CAIRN_OK);
+            assert(cairn_archive_load(fresh, arc) == CAIRN_OK);
+            verify(fresh);
+            cairn_close(fresh);
+            unlink(path2);
+            unlink(arc);
+        }
+    }
+
+    /* final vacuum-copy and verify */
+    snprintf(path2, sizeof(path2), "%s.vac", path);
+    unlink(path2);
+    cairn_close(db);
+    assert(cairn_copy(path, path2) == CAIRN_OK);
+    assert(cairn_open(path2, 0, NULL, &db) == CAIRN_OK);
+    verify(db);
+    cairn_close(db);
+
+    unlink(path);
+    unlink(path2);
+    printf("test_property: OK (%d ops)\n", BATCH * NBATCH);
+    return 0;
+}
