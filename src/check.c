@@ -73,3 +73,77 @@ static cairn_rc check_node(cairn_txn *txn, uint32_t pgno, int depth,
                 rc = check_overflow(txn, c.overflow, c.stored_len);
                 if (rc != CAIRN_OK)
                     goto done;
+            }
+        }
+        rc = CAIRN_OK;
+        goto done;
+    }
+
+    if (type != CAIRN_PAGE_INTERIOR) {
+        rc = CAIRN_CORRUPT;
+        goto done;
+    }
+
+    /* Interior: collect children and check separator ordering while pinned. */
+    uint32_t *children = malloc((size_t)(n + 1) * sizeof(uint32_t));
+    if (!children) {
+        rc = CAIRN_NOMEM;
+        goto done;
+    }
+    const uint8_t *prev = NULL;
+    uint32_t prevlen = 0;
+    for (int i = 0; i < n; i++) {
+        interior_cell c;
+        rc = node_get_interior(pg->data, psize, i, &c);
+        if (rc != CAIRN_OK) {
+            free(children);
+            goto done;
+        }
+        if (prev && cairn_key_cmp(prev, prevlen, c.key, c.key_len) >= 0) {
+            free(children);
+            rc = CAIRN_CORRUPT;
+            goto done;
+        }
+        prev = c.key;
+        prevlen = c.key_len;
+        children[i] = c.child;
+    }
+    children[n] = node_rightmost(pg->data);
+    cairn_pager_unref(p, pg);
+
+    for (int i = 0; i <= n; i++) {
+        if (children[i] < CAIRN_FIRST_DATA_PAGE ||
+            children[i] >= p->page_count) {
+            free(children);
+            return CAIRN_CORRUPT;
+        }
+        rc = check_node(txn, children[i], depth + 1, budget);
+        if (rc != CAIRN_OK) {
+            free(children);
+            return rc;
+        }
+    }
+    free(children);
+    return CAIRN_OK;
+
+done:
+    cairn_pager_unref(p, pg);
+    return rc;
+}
+
+cairn_rc cairn_check(cairn_db *db) {
+    if (!db)
+        return CAIRN_INVAL;
+    cairn_txn *txn;
+    cairn_rc rc = cairn_txn_begin(db, CAIRN_TXN_RDONLY, &txn);
+    if (rc != CAIRN_OK)
+        return rc;
+    if (txn->root == 0) {
+        cairn_txn_commit(txn);
+        return CAIRN_OK;
+    }
+    uint64_t budget = db->pager.page_count * 2 + 16;
+    rc = check_node(txn, txn->root, 0, &budget);
+    cairn_txn_commit(txn);
+    return rc;
+}
