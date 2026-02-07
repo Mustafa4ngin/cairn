@@ -58,3 +58,62 @@ static void exercise(const uint8_t *img, size_t len) {
     int fd = mkstemp(path);
     if (fd < 0)
         return;
+    if (write(fd, img, len) != (ssize_t)len) {
+        close(fd);
+        unlink(path);
+        return;
+    }
+    close(fd);
+
+    cairn_db *db;
+    if (cairn_open(path, CAIRN_RDONLY, NULL, &db) == CAIRN_OK) {
+        cairn_check(db);
+        cairn_txn *t;
+        if (cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t) == CAIRN_OK) {
+            cairn_cursor *c;
+            if (cairn_cursor_open(t, &c) == CAIRN_OK) {
+                cairn_val k, v;
+                long steps = 0;
+                for (cairn_rc rc = cairn_cursor_first(c, &k, &v);
+                     rc == CAIRN_OK && steps < 100000;
+                     rc = cairn_cursor_next(c, &k, &v))
+                    steps++;
+                cairn_cursor_close(c);
+            }
+            cairn_val g;
+            cairn_get(t, S("k00100"), &g);
+            cairn_get(t, S("BIG"), &g);
+            cairn_txn_commit(t);
+        }
+        cairn_close(db);
+    }
+    unlink(path);
+}
+
+int main(void) {
+    size_t len;
+    uint8_t *base = build_base(&len);
+
+    /* single-byte flips spread across the whole file */
+    uint8_t *img = malloc(len);
+    size_t step = len / 700 + 1;
+    for (size_t off = 0; off < len; off += step) {
+        memcpy(img, base, len);
+        img[off] ^= 0xFF;
+        exercise(img, len);
+    }
+
+    /* a few whole-page zero/0xFF wipes and length truncations */
+    for (size_t pg = 0; pg * 512 < len; pg += 1) {
+        memcpy(img, base, len);
+        memset(img + pg * 512, 0, 512 < len - pg * 512 ? 512 : len - pg * 512);
+        exercise(img, len);
+    }
+    for (size_t cut = 64; cut < len; cut += len / 20 + 1)
+        exercise(base, cut);
+
+    free(img);
+    free(base);
+    printf("test_corruption: OK\n");
+    return 0;
+}
