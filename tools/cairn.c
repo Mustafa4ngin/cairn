@@ -119,3 +119,124 @@ static int do_get(const char *path, int argc, char **argv) {
         fprintf(stderr, "get: %s\n", cairn_strerror(rc));
     }
     cairn_txn_commit(txn);
+    cairn_close(db);
+    return rc == CAIRN_OK ? 0 : 1;
+}
+
+static int do_scan(const char *path, const char *seek_key) {
+    cairn_db *db;
+    cairn_rc rc = cairn_open(path, CAIRN_RDONLY, NULL, &db);
+    if (rc != CAIRN_OK) {
+        fprintf(stderr, "open: %s\n", cairn_strerror(rc));
+        return 1;
+    }
+    cairn_txn *txn;
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &txn);
+    cairn_cursor *cur;
+    cairn_cursor_open(txn, &cur);
+    cairn_val k, v;
+    if (seek_key)
+        rc = cairn_cursor_seek(cur, sv(seek_key), &k, &v);
+    else
+        rc = cairn_cursor_first(cur, &k, &v);
+    long count = 0;
+    while (rc == CAIRN_OK) {
+        print_escaped(k.data, k.size);
+        printf(" = ");
+        print_escaped(v.data, v.size);
+        putchar('\n');
+        count++;
+        rc = cairn_cursor_next(cur, &k, &v);
+    }
+    fprintf(stderr, "(%ld entries)\n", count);
+    cairn_cursor_close(cur);
+    cairn_txn_commit(txn);
+    cairn_close(db);
+    return 0;
+}
+
+static int do_stat(const char *path) {
+    cairn_db *db;
+    cairn_rc rc = cairn_open(path, CAIRN_RDONLY, NULL, &db);
+    if (rc != CAIRN_OK) {
+        fprintf(stderr, "open: %s\n", cairn_strerror(rc));
+        return 1;
+    }
+    printf("version       %s\n", cairn_version_string());
+    printf("page_size     %u\n", db->working.page_size);
+    printf("page_count    %llu\n", (unsigned long long)db->pager.page_count);
+    printf("root          %u\n", db->working.root);
+    printf("freelist_head %u\n", db->working.freelist_head);
+    printf("freelist_cnt  %llu\n",
+           (unsigned long long)db->working.freelist_count);
+    printf("txn_id        %llu\n", (unsigned long long)db->working.txn_id);
+
+    cairn_stats st;
+    if (cairn_stat(db, &st) == CAIRN_OK) {
+        printf("entries       %llu\n", (unsigned long long)st.entries);
+        printf("depth         %u\n", st.depth);
+        printf("named_dbs     %llu\n", (unsigned long long)st.named_dbs);
+        printf("free_pages    %llu\n", (unsigned long long)st.free_pages);
+    }
+    cairn_close(db);
+    return 0;
+}
+
+static int do_vacuum(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.vacuum.tmp", path);
+    remove(tmp);
+    cairn_rc rc = cairn_copy(path, tmp);
+    if (rc != CAIRN_OK) {
+        fprintf(stderr, "vacuum: %s\n", cairn_strerror(rc));
+        remove(tmp);
+        return 1;
+    }
+    if (rename(tmp, path) != 0) {
+        perror("rename");
+        remove(tmp);
+        return 1;
+    }
+    printf("vacuum: ok\n");
+    return 0;
+}
+
+static int do_check(const char *path) {
+    cairn_db *db;
+    cairn_rc rc = cairn_open(path, CAIRN_RDONLY, NULL, &db);
+    if (rc != CAIRN_OK) {
+        fprintf(stderr, "open: %s\n", cairn_strerror(rc));
+        return 1;
+    }
+    rc = cairn_check(db);
+    cairn_close(db);
+    printf("check: %s\n", rc == CAIRN_OK ? "ok" : cairn_strerror(rc));
+    return rc == CAIRN_OK ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3)
+        return usage();
+    const char *path = argv[1];
+    const char *cmd = argv[2];
+    int rest = argc - 3;
+    char **args = argv + 3;
+
+    if (strcmp(cmd, "create") == 0)
+        return do_create(path, rest, args);
+    if (strcmp(cmd, "put") == 0 || strcmp(cmd, "del") == 0)
+        return do_write(path, cmd, rest, args);
+    if (strcmp(cmd, "get") == 0)
+        return do_get(path, rest, args);
+    if (strcmp(cmd, "scan") == 0)
+        return do_scan(path, NULL);
+    if (strcmp(cmd, "seek") == 0)
+        return do_scan(path, rest > 0 ? args[0] : NULL);
+    if (strcmp(cmd, "stat") == 0)
+        return do_stat(path);
+    if (strcmp(cmd, "check") == 0)
+        return do_check(path);
+    if (strcmp(cmd, "vacuum") == 0)
+        return do_vacuum(path);
+    return usage();
+}
