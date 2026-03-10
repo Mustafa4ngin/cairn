@@ -107,3 +107,111 @@ cairn_rc cairn_rec_add_real(cairn_rec_builder *b, double v) {
         rc = put_bytes(b, enc, 8);
     if (rc == CAIRN_OK)
         b->count++;
+    return rc;
+}
+
+static cairn_rc add_blobby(cairn_rec_builder *b, uint8_t type, const void *s,
+                           size_t n) {
+    cairn_rc rc = put_byte(b, type);
+    if (rc == CAIRN_OK)
+        rc = put_varint(b, n);
+    if (rc == CAIRN_OK)
+        rc = put_bytes(b, s, n);
+    if (rc == CAIRN_OK)
+        b->count++;
+    return rc;
+}
+
+cairn_rc cairn_rec_add_text(cairn_rec_builder *b, const void *s, size_t n) {
+    return add_blobby(b, CAIRN_REC_TEXT, s, n);
+}
+
+cairn_rc cairn_rec_add_blob(cairn_rec_builder *b, const void *s, size_t n) {
+    return add_blobby(b, CAIRN_REC_BLOB, s, n);
+}
+
+const uint8_t *cairn_rec_finish(cairn_rec_builder *b, size_t *len_out) {
+    cairn_put_u16(b->buf + 1, b->count);
+    if (len_out)
+        *len_out = b->len;
+    return b->buf;
+}
+
+void cairn_rec_free(cairn_rec_builder *b) {
+    free(b->buf);
+    b->buf = NULL;
+    b->len = b->cap = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* decoder                                                            */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_rec_iter_init(cairn_rec_iter *it, const void *data, size_t len) {
+    const uint8_t *d = data;
+    if (len < REC_HDR)
+        return CAIRN_CORRUPT;
+    if (d[0] != REC_VERSION)
+        return CAIRN_VERSION;
+    it->count = cairn_get_u16(d + 1);
+    it->p = d + REC_HDR;
+    it->end = d + len;
+    it->idx = 0;
+    return CAIRN_OK;
+}
+
+uint16_t cairn_rec_field_count(const cairn_rec_iter *it) {
+    return it->count;
+}
+
+int cairn_rec_iter_next(cairn_rec_iter *it, cairn_rec_field *out) {
+    if (it->idx >= it->count)
+        return 0;
+    if (it->p >= it->end)
+        return -1;
+
+    uint8_t type = *it->p++;
+    memset(out, 0, sizeof(*out));
+    out->type = type;
+
+    switch (type) {
+    case CAIRN_REC_NULL:
+        break;
+    case CAIRN_REC_INT: {
+        uint64_t raw;
+        int n = cairn_varint_decode(it->p, it->end, &raw);
+        if (n == 0)
+            return -1;
+        it->p += n;
+        out->i = zigzag_decode(raw);
+        break;
+    }
+    case CAIRN_REC_REAL: {
+        if ((size_t)(it->end - it->p) < 8)
+            return -1;
+        uint64_t bits = cairn_get_u64(it->p);
+        it->p += 8;
+        memcpy(&out->r, &bits, 8);
+        break;
+    }
+    case CAIRN_REC_TEXT:
+    case CAIRN_REC_BLOB: {
+        uint64_t n;
+        int k = cairn_varint_decode(it->p, it->end, &n);
+        if (k == 0)
+            return -1;
+        it->p += k;
+        if (n > (uint64_t)(it->end - it->p))
+            return -1;
+        out->data = it->p;
+        out->size = (uint32_t)n;
+        it->p += n;
+        break;
+    }
+    default:
+        return -1; /* unknown field type */
+    }
+
+    it->idx++;
+    return 1;
+}
