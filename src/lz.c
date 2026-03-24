@@ -99,3 +99,103 @@ cairn_rc cairn_lz_compress(const void *src, size_t n, uint8_t **out,
 }
 
 /* ------------------------------------------------------------------ */
+/* decompress                                                         */
+/* ------------------------------------------------------------------ */
+
+cairn_rc cairn_lz_decompress(const void *src, size_t n, uint8_t **out,
+                             size_t *out_len) {
+    const uint8_t *in = src;
+    if (n < 4)
+        return CAIRN_CORRUPT;
+    uint32_t osize = cairn_get_u32(in);
+    if (osize > CAIRN_LZ_MAX_OUTPUT)
+        return CAIRN_CORRUPT;
+
+    uint8_t *o = malloc(osize ? osize : 1);
+    if (!o)
+        return CAIRN_NOMEM;
+
+    const uint8_t *ip = in + 4;
+    const uint8_t *ip_end = in + n;
+    size_t op = 0;
+
+    while (ip < ip_end && op < osize) {
+        uint8_t tag = *ip++;
+        for (int bit = 0; bit < 8 && op < osize; bit++) {
+            if (tag & (1u << bit)) {
+                if (ip >= ip_end)
+                    goto corrupt;
+                o[op++] = *ip++;
+            } else {
+                if (ip + 2 > ip_end)
+                    goto corrupt;
+                uint8_t b0 = *ip++;
+                uint8_t b1 = *ip++;
+                size_t off = (((size_t)(b1 >> 4) & 0x0F) << 8) | b0;
+                size_t len = (size_t)(b1 & 0x0F) + LZ_MIN_MATCH;
+                if (off == 0 || off > op)
+                    goto corrupt;
+                if (op + len > osize)
+                    goto corrupt;
+                for (size_t i = 0; i < len; i++) {
+                    o[op] = o[op - off];
+                    op++;
+                }
+            }
+        }
+    }
+
+    if (op != osize)
+        goto corrupt;
+    *out = o;
+    *out_len = osize;
+    return CAIRN_OK;
+
+corrupt:
+    free(o);
+    return CAIRN_CORRUPT;
+}
+
+cairn_rc cairn_lz_decompress_into(uint8_t *dst, size_t dstcap, const void *src,
+                                  size_t n) {
+    const uint8_t *in = src;
+    if (n < 4)
+        return CAIRN_CORRUPT;
+    uint32_t osize = cairn_get_u32(in);
+    if (osize > CAIRN_LZ_MAX_OUTPUT)
+        return CAIRN_CORRUPT;
+
+    const uint8_t *ip = in + 4;
+    const uint8_t *ip_end = in + n;
+    size_t op = 0;
+
+    while (ip < ip_end && op < osize) {
+        uint8_t tag = *ip++;
+        for (int bit = 0; bit < 8 && op < osize; bit++) {
+            if (tag & (1u << bit)) {
+                if (ip >= ip_end)
+                    return CAIRN_CORRUPT;
+                dst[op++] = *ip++;
+            } else {
+                if (ip + 2 > ip_end)
+                    return CAIRN_CORRUPT;
+                uint8_t b0 = *ip++;
+                uint8_t b1 = *ip++;
+                size_t off = (((size_t)(b1 >> 4) & 0x0F) << 8) | b0;
+                size_t len = (size_t)(b1 & 0x0F) + LZ_MIN_MATCH;
+                if (off == 0 || off > op)
+                    return CAIRN_CORRUPT;
+                if (op + len > osize)
+                    return CAIRN_CORRUPT;
+                for (size_t i = 0; i < len; i++) {
+                    dst[op] = dst[op - off];
+                    op++;
+                }
+            }
+        }
+    }
+    if (op != osize)
+        return CAIRN_CORRUPT;
+    (void)dstcap;
+    return CAIRN_OK;
+}
