@@ -59,3 +59,64 @@ int cairn_csv_next(cairn_csv *c, const uint8_t **data, size_t *len,
     }
 
     if (*c->p == '"') {
+        /* quoted field: decode into scratch */
+        c->p++;
+        size_t n = 0;
+        for (;;) {
+            if (c->p >= c->end)
+                return -1; /* unterminated quote */
+            uint8_t ch = *c->p++;
+            if (ch == '"') {
+                if (c->p < c->end && *c->p == '"') {
+                    if (reserve(c, n + 1) != 0)
+                        return -1;
+                    c->buf[n++] = '"';
+                    c->p++;
+                } else {
+                    break; /* closing quote */
+                }
+            } else {
+                if (reserve(c, n + 1) != 0)
+                    return -1;
+                c->buf[n++] = ch;
+            }
+        }
+        /* after the closing quote only a delimiter or EOR may follow */
+        if (c->p >= c->end) {
+            *end_of_record = 1;
+            c->pending = 0;
+        } else if (*c->p == ',') {
+            c->p++;
+            c->pending = 1;
+        } else if (*c->p == '\n' || *c->p == '\r') {
+            eat_newline(c);
+            *end_of_record = 1;
+            c->pending = 0;
+        } else {
+            return -1; /* junk after quoted field */
+        }
+        *data = c->buf ? c->buf : (const uint8_t *)"";
+        *len = n;
+        return 1;
+    }
+
+    /* unquoted field: view into the input up to the next delimiter */
+    const uint8_t *start = c->p;
+    while (c->p < c->end && *c->p != ',' && *c->p != '\n' && *c->p != '\r')
+        c->p++;
+    *data = start;
+    *len = (size_t)(c->p - start);
+
+    if (c->p >= c->end) {
+        *end_of_record = 1;
+        c->pending = 0;
+    } else if (*c->p == ',') {
+        c->p++;
+        c->pending = 1;
+    } else {
+        eat_newline(c);
+        *end_of_record = 1;
+        c->pending = 0;
+    }
+    return 1;
+}
