@@ -104,3 +104,109 @@ cairn_rc cairn_dbi_open(cairn_txn *txn, const char *name, int flags,
     h->name = malloc(nlen + 1);
     if (!h->name) {
         free(h);
+        return CAIRN_NOMEM;
+    }
+    memcpy(h->name, name, nlen + 1);
+    h->name_len = (uint32_t)nlen;
+    h->txn = txn;
+    h->root = root;
+    h->entries = entries;
+    h->dirty = !exists; /* a freshly created db must be written to the catalog */
+    *out = h;
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_dbi_get(cairn_dbi *dbi, cairn_val key, cairn_val *out) {
+    if (!dbi || !out)
+        return CAIRN_INVAL;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    return cairn_btree_get(dbi->txn, dbi->root, key.data, (uint32_t)key.size,
+                           out);
+}
+
+cairn_rc cairn_dbi_put(cairn_dbi *dbi, cairn_val key, cairn_val val,
+                       int flags) {
+    if (!dbi)
+        return CAIRN_INVAL;
+    if (dbi->txn->read_only)
+        return CAIRN_READONLY;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+
+    cairn_val existing;
+    cairn_rc gr = cairn_btree_get(dbi->txn, dbi->root, key.data,
+                                  (uint32_t)key.size, &existing);
+
+    cairn_rc rc = cairn_btree_put(dbi->txn, &dbi->root, key.data,
+                                  (uint32_t)key.size, val.data, val.size, flags);
+    if (rc == CAIRN_OK) {
+        if (gr == CAIRN_NOTFOUND)
+            dbi->entries++;
+        dbi->dirty = true;
+    }
+    return rc;
+}
+
+cairn_rc cairn_dbi_del(cairn_dbi *dbi, cairn_val key) {
+    if (!dbi)
+        return CAIRN_INVAL;
+    if (dbi->txn->read_only)
+        return CAIRN_READONLY;
+    if (key.size == 0 || key.size > UINT32_MAX)
+        return CAIRN_INVAL;
+    cairn_rc rc =
+        cairn_btree_del(dbi->txn, &dbi->root, key.data, (uint32_t)key.size);
+    if (rc == CAIRN_OK) {
+        if (dbi->entries)
+            dbi->entries--;
+        dbi->dirty = true;
+    }
+    return rc;
+}
+
+cairn_rc cairn_dbi_cursor(cairn_dbi *dbi, cairn_cursor **out) {
+    if (!dbi || !out)
+        return CAIRN_INVAL;
+    cairn_rc rc = cairn_cursor_open(dbi->txn, out);
+    if (rc != CAIRN_OK)
+        return rc;
+    (*out)->root = dbi->root;
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_dbi_close(cairn_dbi *dbi) {
+    if (!dbi)
+        return CAIRN_OK;
+    cairn_rc rc = CAIRN_OK;
+    if (dbi->dirty && !dbi->txn->read_only) {
+        uint8_t desc[SUBDB_DESC_SIZE];
+        build_desc(desc, dbi->root, dbi->entries);
+        rc = cairn_btree_put(dbi->txn, &dbi->txn->catalog_root, dbi->name,
+                             dbi->name_len, desc, SUBDB_DESC_SIZE, 0);
+    }
+    free(dbi->name);
+    free(dbi);
+    return rc;
+}
+
+cairn_rc cairn_dbi_drop(cairn_txn *txn, const char *name) {
+    if (!txn || txn->done || !name)
+        return CAIRN_INVAL;
+    if (txn->read_only)
+        return CAIRN_READONLY;
+    size_t nlen = strlen(name);
+    if (nlen == 0)
+        return CAIRN_INVAL;
+    if (txn->catalog_root == 0)
+        return CAIRN_NOTFOUND;
+    return cairn_btree_del(txn, &txn->catalog_root, name, (uint32_t)nlen);
+}
+
+cairn_rc cairn_catalog_cursor(cairn_txn *txn, cairn_cursor **out) {
+    cairn_rc rc = cairn_cursor_open(txn, out);
+    if (rc != CAIRN_OK)
+        return rc;
+    (*out)->root = txn->catalog_root;
+    return CAIRN_OK;
+}
