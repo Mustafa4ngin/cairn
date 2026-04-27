@@ -64,3 +64,68 @@ int main(void) {
     cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
     assert(cairn_dbi_open(t, "users", 0, &users) == CAIRN_OK);
     assert(cairn_dbi_open(t, "logs", 0, &logs) == CAIRN_OK);
+    cairn_dbi *missing;
+    assert(cairn_dbi_open(t, "nope", 0, &missing) == CAIRN_NOTFOUND);
+
+    cairn_val g;
+    assert(cairn_dbi_get(users, S("shared"), &g) == CAIRN_OK &&
+           g.size == 1 && memcmp(g.data, "U", 1) == 0);
+    assert(cairn_dbi_get(logs, S("shared"), &g) == CAIRN_OK &&
+           memcmp(g.data, "L", 1) == 0);
+    assert(cairn_get(t, S("shared"), &g) == CAIRN_OK &&
+           memcmp(g.data, "M", 1) == 0);
+
+    for (int i = 0; i < 300; i++) {
+        char k[16], v[24];
+        sprintf(k, "id%04d", i);
+        sprintf(v, "user-%d", i);
+        assert(cairn_dbi_get(users, S(k), &g) == CAIRN_OK);
+        assert(g.size == strlen(v) && memcmp(g.data, v, g.size) == 0);
+    }
+
+    /* per-database ordered scan visits 301 entries (300 + "shared") */
+    cairn_cursor *c;
+    assert(cairn_dbi_cursor(users, &c) == CAIRN_OK);
+    int n = 0;
+    cairn_val ck, cv;
+    for (cairn_rc rc = cairn_cursor_first(c, &ck, &cv); rc == CAIRN_OK;
+         rc = cairn_cursor_next(c, &ck, &cv))
+        n++;
+    assert(n == 301);
+    cairn_cursor_close(c);
+
+    cairn_dbi_close(users);
+    cairn_dbi_close(logs);
+    cairn_txn_commit(t);
+
+    /* delete from one database, confirm the other is untouched */
+    cairn_txn_begin(db, 0, &t);
+    cairn_dbi_open(t, "users", 0, &users);
+    for (int i = 0; i < 300; i += 2) {
+        char k[16];
+        sprintf(k, "id%04d", i);
+        assert(cairn_dbi_del(users, S(k)) == CAIRN_OK);
+    }
+    cairn_dbi_close(users);
+    cairn_txn_commit(t);
+
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
+    cairn_dbi_open(t, "users", 0, &users);
+    cairn_dbi_open(t, "logs", 0, &logs);
+    for (int i = 0; i < 300; i++) {
+        char k[16];
+        sprintf(k, "id%04d", i);
+        cairn_rc ru = cairn_dbi_get(users, S(k), &g);
+        cairn_rc rl = cairn_dbi_get(logs, S(k), &g);
+        assert(rl == CAIRN_OK); /* logs untouched */
+        assert(ru == (i % 2 == 0 ? CAIRN_NOTFOUND : CAIRN_OK));
+    }
+    cairn_dbi_close(users);
+    cairn_dbi_close(logs);
+    cairn_txn_commit(t);
+
+    cairn_close(db);
+    unlink(path);
+    printf("test_named: OK\n");
+    return 0;
+}
