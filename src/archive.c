@@ -90,3 +90,94 @@ static cairn_rc wr(int fd, const void *b, size_t n) {
             return CAIRN_IOERR;
         p += w;
         n -= (size_t)w;
+    }
+    return CAIRN_OK;
+}
+
+static cairn_rc wr_entry(int fd, cairn_val k, cairn_val v) {
+    uint8_t hdr[9];
+    hdr[0] = CAIRN_AR_ENTRY;
+    cairn_put_u32(hdr + 1, (uint32_t)k.size);
+    cairn_rc rc = wr(fd, hdr, 5);
+    if (rc == CAIRN_OK)
+        rc = wr(fd, k.data, k.size);
+    if (rc != CAIRN_OK)
+        return rc;
+    uint8_t vl[4];
+    cairn_put_u32(vl, (uint32_t)v.size);
+    rc = wr(fd, vl, 4);
+    if (rc == CAIRN_OK)
+        rc = wr(fd, v.data, v.size);
+    return rc;
+}
+
+static cairn_rc dump_cursor(int fd, cairn_cursor *cur) {
+    cairn_val k, v;
+    cairn_rc rc = cairn_cursor_first(cur, &k, &v);
+    while (rc == CAIRN_OK) {
+        cairn_rc wrc = wr_entry(fd, k, v);
+        if (wrc != CAIRN_OK)
+            return wrc;
+        rc = cairn_cursor_next(cur, &k, &v);
+    }
+    return (rc == CAIRN_NOTFOUND) ? CAIRN_OK : rc;
+}
+
+cairn_rc cairn_archive_dump(cairn_db *db, const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return CAIRN_IOERR;
+
+    cairn_txn *t = NULL;
+    cairn_cursor *c = NULL;
+    cairn_rc rc = wr(fd, AR_MAGIC, sizeof(AR_MAGIC));
+    if (rc != CAIRN_OK)
+        goto out;
+    if ((rc = cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t)) != CAIRN_OK)
+        goto out;
+
+    uint8_t main_tag = CAIRN_AR_MAIN;
+    if ((rc = wr(fd, &main_tag, 1)) != CAIRN_OK)
+        goto out;
+    if ((rc = cairn_cursor_open(t, &c)) != CAIRN_OK)
+        goto out;
+    rc = dump_cursor(fd, c);
+    cairn_cursor_close(c);
+    c = NULL;
+    if (rc != CAIRN_OK)
+        goto out;
+
+    cairn_cursor *cat;
+    if (cairn_catalog_cursor(t, &cat) == CAIRN_OK) {
+        cairn_val name, desc;
+        for (cairn_rc cr = cairn_cursor_first(cat, &name, &desc);
+             cr == CAIRN_OK; cr = cairn_cursor_next(cat, &name, &desc)) {
+            if (name.size == 0 || name.size > 65535)
+                continue;
+            char nm[256];
+            if (name.size >= sizeof(nm))
+                continue;
+            memcpy(nm, name.data, name.size);
+            nm[name.size] = 0;
+
+            uint8_t hdr[3];
+            hdr[0] = CAIRN_AR_NAMED;
+            cairn_put_u16(hdr + 1, (uint16_t)name.size);
+            if ((rc = wr(fd, hdr, 3)) != CAIRN_OK ||
+                (rc = wr(fd, name.data, name.size)) != CAIRN_OK)
+                break;
+
+            cairn_dbi *h;
+            if (cairn_dbi_open(t, nm, 0, &h) != CAIRN_OK)
+                continue;
+            cairn_cursor *sc;
+            if (cairn_dbi_cursor(h, &sc) == CAIRN_OK) {
+                rc = dump_cursor(fd, sc);
+                cairn_cursor_close(sc);
+            }
+            cairn_dbi_close(h);
+            if (rc != CAIRN_OK)
+                break;
+        }
+        cairn_cursor_close(cat);
+    }
