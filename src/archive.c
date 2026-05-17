@@ -181,3 +181,96 @@ cairn_rc cairn_archive_dump(cairn_db *db, const char *path) {
         }
         cairn_cursor_close(cat);
     }
+
+    if (rc == CAIRN_OK) {
+        uint8_t endtag = CAIRN_AR_END;
+        rc = wr(fd, &endtag, 1);
+    }
+
+out:
+    if (c)
+        cairn_cursor_close(c);
+    if (t)
+        cairn_txn_commit(t);
+    close(fd);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* load                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    cairn_txn *txn;
+    cairn_dbi *current; /* NULL means the main database */
+} load_ctx;
+
+static cairn_rc load_cb(void *vctx, const cairn_ar_event *ev) {
+    load_ctx *c = vctx;
+    if (ev->kind == CAIRN_AR_MAIN) {
+        if (c->current) {
+            cairn_dbi_close(c->current);
+            c->current = NULL;
+        }
+    } else if (ev->kind == CAIRN_AR_NAMED) {
+        if (c->current)
+            cairn_dbi_close(c->current);
+        c->current = NULL;
+        if (ev->namelen >= 256)
+            return CAIRN_INVAL;
+        char nm[256];
+        memcpy(nm, ev->name, ev->namelen);
+        nm[ev->namelen] = 0;
+        return cairn_dbi_open(c->txn, nm, CAIRN_CREATE, &c->current);
+    } else if (ev->kind == CAIRN_AR_ENTRY) {
+        cairn_val k = {ev->key, ev->klen}, v = {ev->val, ev->vlen};
+        if (ev->klen == 0)
+            return CAIRN_OK;
+        if (c->current)
+            return cairn_dbi_put(c->current, k, v, 0);
+        return cairn_put(c->txn, k, v, 0);
+    }
+    return CAIRN_OK;
+}
+
+cairn_rc cairn_archive_load(cairn_db *db, const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return CAIRN_IOERR;
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0) {
+        close(fd);
+        return CAIRN_IOERR;
+    }
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf) {
+        close(fd);
+        return CAIRN_NOMEM;
+    }
+    size_t got = 0;
+    while (got < (size_t)sz) {
+        ssize_t n = pread(fd, buf + got, (size_t)sz - got, (off_t)got);
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+
+    cairn_txn *t;
+    cairn_rc rc = cairn_txn_begin(db, 0, &t);
+    if (rc != CAIRN_OK) {
+        free(buf);
+        return rc;
+    }
+    load_ctx ctx = {t, NULL};
+    rc = cairn_archive_replay(buf, got, load_cb, &ctx);
+    if (ctx.current)
+        cairn_dbi_close(ctx.current);
+    free(buf);
+
+    if (rc == CAIRN_OK)
+        rc = cairn_txn_commit(t);
+    else
+        cairn_txn_abort(t);
+    return rc;
+}
