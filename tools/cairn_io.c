@@ -81,3 +81,86 @@ static int do_import(const char *dbpath, const char *csvpath) {
             if (rc <= 0)
                 break;
             cairn_rec_add_text(&b, fd, fl);
+        }
+        size_t vlen;
+        const uint8_t *val = cairn_rec_finish(&b, &vlen);
+        cairn_val k = {key, klen}, v = {val, vlen};
+        if (klen > 0)
+            cairn_put(t, k, v, 0);
+        cairn_rec_free(&b);
+        rows++;
+    }
+
+    cairn_csv_free(&csv);
+    cairn_rc cr = cairn_txn_commit(t);
+    cairn_close(db);
+    free(data);
+    printf("imported %ld rows (%s)\n", rows, cairn_strerror(cr));
+    return 0;
+}
+
+static void csv_emit(const uint8_t *s, size_t n) {
+    int need_quote = 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == ',' || s[i] == '"' || s[i] == '\n' || s[i] == '\r')
+            need_quote = 1;
+    if (!need_quote) {
+        fwrite(s, 1, n, stdout);
+        return;
+    }
+    putchar('"');
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '"')
+            putchar('"');
+        putchar(s[i]);
+    }
+    putchar('"');
+}
+
+static int do_export(const char *dbpath) {
+    cairn_db *db;
+    if (cairn_open(dbpath, CAIRN_RDONLY, NULL, &db) != CAIRN_OK)
+        return 1;
+    cairn_txn *t;
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
+    cairn_cursor *c;
+    cairn_cursor_open(t, &c);
+
+    cairn_val k, v;
+    for (cairn_rc rc = cairn_cursor_first(c, &k, &v); rc == CAIRN_OK;
+         rc = cairn_cursor_next(c, &k, &v)) {
+        csv_emit(k.data, k.size);
+        cairn_rec_iter it;
+        if (cairn_rec_iter_init(&it, v.data, v.size) == CAIRN_OK) {
+            cairn_rec_field f;
+            while (cairn_rec_iter_next(&it, &f) == 1) {
+                putchar(',');
+                if (f.type == CAIRN_REC_TEXT || f.type == CAIRN_REC_BLOB)
+                    csv_emit(f.data, f.size);
+                else if (f.type == CAIRN_REC_INT)
+                    printf("%lld", (long long)f.i);
+                else if (f.type == CAIRN_REC_REAL)
+                    printf("%g", f.r);
+            }
+        }
+        putchar('\n');
+    }
+
+    cairn_cursor_close(c);
+    cairn_txn_commit(t);
+    cairn_close(db);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: cairn_io <file> <import <csv>|export>\n");
+        return 2;
+    }
+    if (strcmp(argv[2], "import") == 0 && argc >= 4)
+        return do_import(argv[1], argv[3]);
+    if (strcmp(argv[2], "export") == 0)
+        return do_export(argv[1]);
+    fprintf(stderr, "usage: cairn_io <file> <import <csv>|export>\n");
+    return 2;
+}
