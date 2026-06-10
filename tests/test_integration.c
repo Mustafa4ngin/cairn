@@ -57,3 +57,61 @@ static void test_records_in_db(cairn_db *db) {
         sprintf(k, "r%05d", i);
         cairn_val got;
         assert(cairn_get(t, S(k), &got) == CAIRN_OK);
+
+        cairn_rec_iter it;
+        assert(cairn_rec_iter_init(&it, got.data, got.size) == CAIRN_OK);
+        assert(cairn_rec_field_count(&it) == 4);
+        cairn_rec_field f;
+        assert(cairn_rec_iter_next(&it, &f) == 1 && f.i == i);
+        assert(cairn_rec_iter_next(&it, &f) == 1 && f.i == (int64_t)i * i - 7);
+        assert(cairn_rec_iter_next(&it, &f) == 1 && f.type == CAIRN_REC_TEXT);
+        char name[32];
+        sprintf(name, "row-%d", i);
+        assert(f.size == strlen(name) && memcmp(f.data, name, f.size) == 0);
+        assert(cairn_rec_iter_next(&it, &f) == 1 && f.r == i + 0.5);
+    }
+    cairn_txn_commit(t);
+}
+
+/* store a compressed blob and round-trip it through the db */
+static void test_compressed_value(cairn_db *db) {
+    size_t n = 40000;
+    uint8_t *orig = malloc(n);
+    for (size_t i = 0; i < n; i++)
+        orig[i] = (uint8_t)((i / 17) % 13); /* compressible */
+
+    uint8_t *comp;
+    size_t clen;
+    assert(cairn_lz_compress(orig, n, &comp, &clen) == CAIRN_OK);
+    assert(clen < n); /* actually shrank */
+
+    cairn_txn *t;
+    cairn_txn_begin(db, 0, &t);
+    cairn_val key = S("blob"), val = {comp, clen};
+    assert(cairn_put(t, key, val, 0) == CAIRN_OK);
+    cairn_txn_commit(t);
+
+    cairn_txn_begin(db, CAIRN_TXN_RDONLY, &t);
+    cairn_val got;
+    assert(cairn_get(t, S("blob"), &got) == CAIRN_OK);
+    uint8_t *dec;
+    size_t dlen;
+    assert(cairn_lz_decompress(got.data, got.size, &dec, &dlen) == CAIRN_OK);
+    assert(dlen == n && memcmp(dec, orig, n) == 0);
+    cairn_txn_commit(t);
+
+    free(orig);
+    free(comp);
+    free(dec);
+}
+
+int main(void) {
+    char path[64];
+    cairn_db *db = open_tmp(path);
+    test_records_in_db(db);
+    test_compressed_value(db);
+    cairn_close(db);
+    unlink(path);
+    printf("test_integration: OK\n");
+    return 0;
+}
