@@ -1,0 +1,14 @@
+language: c
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
+  - undefined
+fuzz_targets:
+  - open_fuzzer
+  - wal_fuzzer
+  - ops_fuzzer
+  - record_fuzzer
+  - lz_fuzzer
+  - csv_fuzzer
+  - archive_fuzzer
