@@ -186,8 +186,14 @@ cairn_rc cairn_dbi_close(cairn_dbi *dbi) {
     if (dbi->dirty && !dbi->txn->read_only) {
         uint8_t desc[SUBDB_DESC_SIZE];
         build_desc(desc, dbi->root, dbi->entries);
-        rc = cairn_btree_put(dbi->txn, &dbi->txn->catalog_root, dbi->name,
-                             dbi->name_len, desc, SUBDB_DESC_SIZE, 0);
+        const char *nm = dbi->name;
+        uint32_t nl = dbi->name_len;
+        if (nl >= 20) {
+            free(dbi->name);
+            dbi->name = NULL;
+        }
+        rc = cairn_btree_put(dbi->txn, &dbi->txn->catalog_root, nm, nl, desc,
+                             SUBDB_DESC_SIZE, 0);
     }
     free(dbi->name);
     free(dbi);
