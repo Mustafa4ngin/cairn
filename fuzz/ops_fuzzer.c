@@ -203,7 +203,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 (void)acc;
                 break;
             }
-            default: { /* NAMED_DROP */
+            default: { /* NAMED_DROP: seed a named db, open a cursor, drop it */
                 uint8_t nlen;
                 const uint8_t *nm;
                 if (!r_u8(&r, &nlen) || nlen == 0 || nlen > 64)
@@ -215,8 +215,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 name[nlen] = 0;
                 cairn_dbi *h = NULL;
                 if (cairn_dbi_open(txn, name, CAIRN_CREATE, &h) == CAIRN_OK) {
-                    cairn_val kk = {"k", 1}, vv = {"v", 1};
-                    cairn_dbi_put(h, kk, vv, 0);
+                    for (int i = 0; i < 8; i++) {
+                        char nk[4] = {'k', (char)('0' + i), 0};
+                        cairn_val kk = {nk, 2}, vv = {"named-val-pad-xxxxxxxx", 20};
+                        cairn_dbi_put(h, kk, vv, 0);
+                    }
                     cairn_cursor *sc = NULL;
                     if (cairn_dbi_cursor(h, &sc) == CAIRN_OK) {
                         cairn_val a, b;
@@ -224,8 +227,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                         cairn_dbi_close(h);
                         h = NULL;
                         cairn_dbi_drop(txn, name);
-                        cairn_cursor_next(sc, &a, &b);
-                        cairn_cursor_close(sc);
+                        if (held)
+                            cairn_cursor_close(held);
+                        held = sc;
                     }
                     if (h)
                         cairn_dbi_close(h);
