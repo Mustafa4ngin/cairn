@@ -99,7 +99,7 @@ cairn_rc node_get_leaf(const uint8_t *pg, uint32_t page_size, int i,
     p += kl;
 
     if (flags & CELL_FLAG_INLINE) {
-        if ((uint64_t)(end - p) + 1 < vl)
+        if ((uint64_t)(end - p) < vl)
             return CAIRN_CORRUPT;
         out->inline_val = p;
         out->overflow = 0;

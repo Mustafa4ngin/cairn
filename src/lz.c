@@ -164,6 +164,8 @@ cairn_rc cairn_lz_decompress_into(uint8_t *dst, size_t dstcap, const void *src,
     uint32_t osize = cairn_get_u32(in);
     if (osize > CAIRN_LZ_MAX_OUTPUT)
         return CAIRN_CORRUPT;
+    if ((size_t)osize > dstcap)
+        return CAIRN_CORRUPT;
 
     const uint8_t *ip = in + 4;
     const uint8_t *ip_end = in + n;
@@ -196,6 +198,5 @@ cairn_rc cairn_lz_decompress_into(uint8_t *dst, size_t dstcap, const void *src,
     }
     if (op != osize)
         return CAIRN_CORRUPT;
-    (void)dstcap;
     return CAIRN_OK;
 }

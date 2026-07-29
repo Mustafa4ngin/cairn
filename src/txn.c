@@ -63,8 +63,10 @@ cairn_rc cairn_txn_alloc(cairn_txn *txn, cairn_page **out) {
         rc = cairn_pager_get(p, reused, &np);
         if (rc != CAIRN_OK)
             return rc;
+        np->refs = 0;
         memset(np->data, 0, psize);
         cairn_pager_mark_dirty(p, np);
+        np->refs = 1;
         if (txn->freelist_count)
             txn->freelist_count--;
         *out = np;
@@ -93,6 +95,12 @@ cairn_rc cairn_txn_free(cairn_txn *txn, uint32_t pgno) {
             cairn_put_u32(t + TRUNK_COUNT_OFF, count + 1);
             cairn_pager_mark_dirty(p, trunk);
             cairn_pager_unref(p, trunk);
+            {
+                cairn_page *fp = NULL;
+                if (cairn_pager_get(p, pgno, &fp) == CAIRN_OK) {
+                    fp->refs = 0;
+                }
+            }
             txn->freelist_count++;
             return CAIRN_OK;
         }
@@ -104,11 +112,11 @@ cairn_rc cairn_txn_free(cairn_txn *txn, uint32_t pgno) {
     cairn_rc rc = cairn_pager_get(p, pgno, &np);
     if (rc != CAIRN_OK)
         return rc;
+    np->refs = 0;
     node_init(np->data, CAIRN_PAGE_FREELIST, psize);
     node_set_next(np->data, txn->freelist_head);
     cairn_put_u32(np->data + TRUNK_COUNT_OFF, 0);
     cairn_pager_mark_dirty(p, np);
-    cairn_pager_unref(p, np);
     txn->freelist_head = pgno;
     txn->freelist_count++;
     return CAIRN_OK;
@@ -120,9 +128,13 @@ cairn_rc cairn_txn_reserve_value(cairn_txn *txn, size_t n) {
     size_t cap = txn->value_buf_cap ? txn->value_buf_cap : 256;
     while (cap < n)
         cap *= 2;
-    uint8_t *nb = realloc(txn->value_buf, cap);
-    if (!nb)
+    free(txn->value_buf);
+    uint8_t *nb = malloc(cap);
+    if (!nb) {
+        txn->value_buf = NULL;
+        txn->value_buf_cap = 0;
         return CAIRN_NOMEM;
+    }
     txn->value_buf = nb;
     txn->value_buf_cap = cap;
     return CAIRN_OK;

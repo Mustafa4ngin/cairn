@@ -82,12 +82,16 @@ cairn_rc cairn_dbi_open(cairn_txn *txn, const char *name, int flags,
     if (exists) {
         /* Re-read the descriptor through a normalized key to detect a torn
          * catalog write before we hand back a handle. */
-        char keybuf[64];
+        char *keybuf = malloc(nlen + 1);
+        if (!keybuf)
+            return CAIRN_NOMEM;
         memcpy(keybuf, name, nlen);
         keybuf[nlen] = '\0';
         cairn_val recheck;
-        if (cairn_btree_get(txn, txn->catalog_root, keybuf, (uint32_t)nlen,
-                            &recheck) != CAIRN_OK)
+        cairn_rc rrc = cairn_btree_get(txn, txn->catalog_root, keybuf,
+                                       (uint32_t)nlen, &recheck);
+        free(keybuf);
+        if (rrc != CAIRN_OK)
             return CAIRN_CORRUPT;
     }
 
@@ -200,6 +204,19 @@ cairn_rc cairn_dbi_drop(cairn_txn *txn, const char *name) {
         return CAIRN_INVAL;
     if (txn->catalog_root == 0)
         return CAIRN_NOTFOUND;
+    cairn_val desc;
+    cairn_rc gr = cairn_btree_get(txn, txn->catalog_root, name, (uint32_t)nlen,
+                                  &desc);
+    if (gr == CAIRN_OK && desc.size == SUBDB_DESC_SIZE) {
+        uint32_t root = 0;
+        uint64_t entries = 0;
+        if (parse_desc(desc.data, desc.size, txn->db->pager.page_count, &root,
+                       &entries) == CAIRN_OK &&
+            root != 0)
+            cairn_txn_free(txn, root);
+    } else if (gr != CAIRN_OK && gr != CAIRN_NOTFOUND) {
+        return gr;
+    }
     return cairn_btree_del(txn, &txn->catalog_root, name, (uint32_t)nlen);
 }
 

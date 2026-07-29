@@ -99,14 +99,12 @@ cairn_rc cairn_overflow_read(cairn_txn *txn, uint32_t first, uint64_t len,
             cairn_pager_unref(p, pg);
             return CAIRN_CORRUPT;
         }
-        memcpy(dst + off, pg->data + PAGE_HDR_SIZE, plen);
-        off += plen;
+        size_t take = (uint64_t)plen > remaining ? (size_t)remaining : plen;
+        memcpy(dst + off, pg->data + PAGE_HDR_SIZE, take);
+        off += take;
         uint32_t next = node_next(pg->data);
         cairn_pager_unref(p, pg);
-        if (plen >= remaining)
-            remaining = 0;
-        else
-            remaining -= plen;
+        remaining -= take;
         if (remaining > 0 && next == 0)
             return CAIRN_CORRUPT;
         pgno = next;

@@ -56,12 +56,13 @@ void cairn_cursor_close(cairn_cursor *cur) {
 }
 
 static cairn_rc push_frame(cairn_cursor *cur, uint32_t pgno, int index) {
-    if (cur->depth > CAIRN_CURSOR_MAX_DEPTH)
+    if (cur->depth >= CAIRN_CURSOR_MAX_DEPTH)
         return CAIRN_CORRUPT;
     cairn_page *pg;
     cairn_rc rc = cairn_txn_page(cur->txn, pgno, &pg);
     if (rc != CAIRN_OK)
         return rc;
+    cairn_pager_unref(&cur->txn->db->pager, pg);
     cur->stack[cur->depth].pgno = pgno;
     cur->stack[cur->depth].page = pg;
     cur->stack[cur->depth].index = index;
