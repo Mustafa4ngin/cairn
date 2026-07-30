@@ -242,6 +242,8 @@ cairn_rc cairn_pager_get_new(cairn_pager *p, cairn_page **out);
 void cairn_pager_ref(cairn_page *pg);
 void cairn_pager_unref(cairn_pager *p, cairn_page *pg);
 void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg);
+void cairn_pager_discard_body(cairn_pager *p, uint32_t pgno);
+void cairn_pager_discard_body_min(cairn_pager *p, uint32_t pgno, int min_refs);
 
 /* Write all dirty pages back; sync flushes them to stable storage. */
 cairn_rc cairn_pager_flush(cairn_pager *p);

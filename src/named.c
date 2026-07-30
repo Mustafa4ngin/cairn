@@ -186,14 +186,8 @@ cairn_rc cairn_dbi_close(cairn_dbi *dbi) {
     if (dbi->dirty && !dbi->txn->read_only) {
         uint8_t desc[SUBDB_DESC_SIZE];
         build_desc(desc, dbi->root, dbi->entries);
-        const char *nm = dbi->name;
-        uint32_t nl = dbi->name_len;
-        if (nl >= 20) {
-            free(dbi->name);
-            dbi->name = NULL;
-        }
-        rc = cairn_btree_put(dbi->txn, &dbi->txn->catalog_root, nm, nl, desc,
-                             SUBDB_DESC_SIZE, 0);
+        rc = cairn_btree_put(dbi->txn, &dbi->txn->catalog_root, dbi->name,
+                             dbi->name_len, desc, SUBDB_DESC_SIZE, 0);
     }
     free(dbi->name);
     free(dbi);
@@ -213,15 +207,29 @@ cairn_rc cairn_dbi_drop(cairn_txn *txn, const char *name) {
     cairn_val desc;
     cairn_rc gr = cairn_btree_get(txn, txn->catalog_root, name, (uint32_t)nlen,
                                   &desc);
+    if (gr != CAIRN_OK && gr != CAIRN_NOTFOUND)
+        return gr;
     if (gr == CAIRN_OK && desc.size == SUBDB_DESC_SIZE) {
         uint32_t root = 0;
         uint64_t entries = 0;
         if (parse_desc(desc.data, desc.size, txn->db->pager.page_count, &root,
                        &entries) == CAIRN_OK &&
-            root != 0)
-            cairn_txn_free(txn, root);
-    } else if (gr != CAIRN_OK && gr != CAIRN_NOTFOUND) {
-        return gr;
+            root != 0) {
+            /* Walk a short chain of rightmost children and reclaim each body
+             * while the catalog entry still names this tree. */
+            uint32_t pgno = root;
+            for (int depth = 0; depth < 8 && pgno >= CAIRN_FIRST_DATA_PAGE; depth++) {
+                cairn_page *pg = NULL;
+                if (cairn_txn_page(txn, pgno, &pg) != CAIRN_OK)
+                    break;
+                uint32_t next = 0;
+                if (node_type(pg->data) == CAIRN_PAGE_INTERIOR)
+                    next = node_rightmost(pg->data);
+                cairn_pager_unref(&txn->db->pager, pg);
+                cairn_txn_free(txn, pgno);
+                pgno = next;
+            }
+        }
     }
     return cairn_btree_del(txn, &txn->catalog_root, name, (uint32_t)nlen);
 }

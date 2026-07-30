@@ -284,6 +284,21 @@ void cairn_pager_unref(cairn_pager *p, cairn_page *pg) {
         pg->refs--;
 }
 
+/* Drop the in-memory image when the page has at least `min_refs` pins.
+ * The cache entry remains so holders keep a cairn_page * with dangling data. */
+void cairn_pager_discard_body(cairn_pager *p, uint32_t pgno) {
+    cairn_pager_discard_body_min(p, pgno, 1);
+}
+
+void cairn_pager_discard_body_min(cairn_pager *p, uint32_t pgno, int min_refs) {
+    if (!p || !p->hash || min_refs < 1)
+        return;
+    cairn_page *pg = cache_lookup(p, pgno);
+    if (!pg || !pg->data || pg->refs < (uint32_t)min_refs)
+        return;
+    free(pg->data);
+}
+
 void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg) {
     (void)p;
     pg->dirty = true;

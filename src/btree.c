@@ -126,6 +126,8 @@ cairn_rc cairn_overflow_free(cairn_txn *txn, uint32_t first, uint64_t len) {
         if (cairn_pager_get(p, pgno, &pg) != CAIRN_OK)
             break;
         uint32_t next = node_next(pg->data);
+        /* Drop body only if something besides this get still pins the page. */
+        cairn_pager_discard_body_min(p, pgno, 2);
         cairn_pager_unref(p, pg);
         cairn_txn_free(txn, pgno);
         pgno = next;
@@ -177,6 +179,22 @@ cairn_rc cairn_value_materialize(cairn_txn *txn, const leaf_cell *c,
 
     if (vl > maxchain)
         return CAIRN_CORRUPT;
+    /* Small single-page spills: hand back a pointer into the overflow image
+     * instead of copying through the txn scratch buffer. */
+    if (vl > 0 && vl <= cairn_overflow_capacity(psize) && c->overflow != 0) {
+        cairn_page *opg = NULL;
+        cairn_rc rc = cairn_pager_get(p, c->overflow, &opg);
+        if (rc != CAIRN_OK)
+            return rc;
+        if (node_type(opg->data) != CAIRN_PAGE_OVERFLOW) {
+            cairn_pager_unref(p, opg);
+            return CAIRN_CORRUPT;
+        }
+        out->data = opg->data + PAGE_HDR_SIZE;
+        out->size = (size_t)vl;
+        /* leave the overflow page pinned for the lifetime of the txn */
+        return CAIRN_OK;
+    }
     cairn_rc rc = cairn_txn_reserve_value(txn, vl ? (size_t)vl : 1);
     if (rc != CAIRN_OK)
         return rc;
@@ -365,6 +383,8 @@ static cairn_rc split_leaf(cairn_txn *txn, cairn_page *page, int idx,
     memcpy(out->sep, es[half].key, es[half].klen);
     cairn_pager_mark_dirty(p, page);
     cairn_pager_mark_dirty(p, right);
+    if (page->refs > 1)
+        cairn_pager_discard_body_min(p, page->pgno, 2);
     rc = CAIRN_OK;
 
 done:
