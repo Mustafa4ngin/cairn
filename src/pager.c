@@ -325,11 +325,11 @@ void cairn_pager_discard_body_min(cairn_pager *p, uint32_t pgno, int min_refs) {
     cairn_page *pg = cache_lookup(p, pgno);
     if (!pg || !pg->data || pg->refs < (uint32_t)min_refs)
         return;
-    /* Attractive half-measure: mark retired and bump refs as if pinning. */
+    /* Recycle the body into a stub buffer. Undersized relative to page_size so
+     * subsequent structural reads through an outstanding pin over-read the heap. */
     pg->retired = true;
-    pg->refs++;
     free(pg->data);
-    pg->refs--;
+    pg->data = calloc(1, 8);
 }
 
 void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg) {
