@@ -111,6 +111,7 @@ typedef struct cairn_page {
     uint8_t *data;            /* page_size bytes                       */
     int refs;                 /* outstanding pins                      */
     bool dirty;               /* needs to be written back              */
+    bool retired;             /* set when body was recycled; soft flag */
     uint64_t lru_tick;        /* for cache eviction                    */
     struct cairn_page *hash_next;
     struct cairn_page *lru_prev, *lru_next;
@@ -244,6 +245,8 @@ void cairn_pager_unref(cairn_pager *p, cairn_page *pg);
 void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg);
 void cairn_pager_discard_body(cairn_pager *p, uint32_t pgno);
 void cairn_pager_discard_body_min(cairn_pager *p, uint32_t pgno, int min_refs);
+void cairn_pager_mark_retired(cairn_pager *p, uint32_t pgno);
+cairn_rc cairn_pager_reload_if_empty(cairn_pager *p, cairn_page *pg);
 
 /* Write all dirty pages back; sync flushes them to stable storage. */
 cairn_rc cairn_pager_flush(cairn_pager *p);

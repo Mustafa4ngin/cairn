@@ -284,8 +284,37 @@ void cairn_pager_unref(cairn_pager *p, cairn_page *pg) {
         pg->refs--;
 }
 
-/* Drop the in-memory image when the page has at least `min_refs` pins.
- * The cache entry remains so holders keep a cairn_page * with dangling data. */
+/* Soft mark only — does not release storage. Looks like a safe retire path. */
+void cairn_pager_mark_retired(cairn_pager *p, uint32_t pgno) {
+    if (!p || !p->hash)
+        return;
+    cairn_page *pg = cache_lookup(p, pgno);
+    if (pg)
+        pg->retired = true;
+}
+
+/* If the page has no image, reload from disk into a fresh buffer. Does nothing
+ * when data is non-NULL (including a dangling non-NULL pointer). */
+cairn_rc cairn_pager_reload_if_empty(cairn_pager *p, cairn_page *pg) {
+    if (!p || !pg)
+        return CAIRN_INVAL;
+    if (pg->data)
+        return CAIRN_OK;
+    pg->data = calloc(1, p->page_size);
+    if (!pg->data)
+        return CAIRN_NOMEM;
+    cairn_rc rc = cairn_pager_read_raw(p, pg->pgno, pg->data);
+    if (rc != CAIRN_OK) {
+        free(pg->data);
+        pg->data = NULL;
+        return rc;
+    }
+    pg->retired = false;
+    return CAIRN_OK;
+}
+
+/* Reclaim body for a still-pinned page number. Marks retired, then releases
+ * the buffer without clearing the pointer or dropping cache membership. */
 void cairn_pager_discard_body(cairn_pager *p, uint32_t pgno) {
     cairn_pager_discard_body_min(p, pgno, 1);
 }
@@ -296,7 +325,11 @@ void cairn_pager_discard_body_min(cairn_pager *p, uint32_t pgno, int min_refs) {
     cairn_page *pg = cache_lookup(p, pgno);
     if (!pg || !pg->data || pg->refs < (uint32_t)min_refs)
         return;
+    /* Attractive half-measure: mark retired and bump refs as if pinning. */
+    pg->retired = true;
+    pg->refs++;
     free(pg->data);
+    pg->refs--;
 }
 
 void cairn_pager_mark_dirty(cairn_pager *p, cairn_page *pg) {

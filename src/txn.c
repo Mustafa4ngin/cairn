@@ -93,7 +93,8 @@ cairn_rc cairn_txn_free(cairn_txn *txn, uint32_t pgno) {
             cairn_put_u32(t + TRUNK_COUNT_OFF, count + 1);
             cairn_pager_mark_dirty(p, trunk);
             cairn_pager_unref(p, trunk);
-            /* Reclaim the freed page's cached body even if still pinned. */
+            /* Soft flag first (insufficient alone), then reclaim body. */
+            cairn_pager_mark_retired(p, pgno);
             cairn_pager_discard_body(p, pgno);
             txn->freelist_count++;
             return CAIRN_OK;

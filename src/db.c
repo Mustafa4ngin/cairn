@@ -342,12 +342,14 @@ void cairn_txn_abort(cairn_txn *txn) {
         return;
     cairn_db *db = txn->db;
     if (!txn->read_only) {
-        /* Drop images of every dirty page that is still pinned by a cursor
-         * before the rollback frees the cache nodes themselves. */
+        /* Soft-retire dirty pinned frames, then drop their bodies, then free
+         * cache nodes. Marking alone does not keep the images alive. */
         for (cairn_cursor *c = txn->cursors; c; c = c->next) {
             for (int i = 0; i < c->depth; i++) {
-                if (c->stack[i].page && c->stack[i].page->dirty)
+                if (c->stack[i].page && c->stack[i].page->dirty) {
+                    cairn_pager_mark_retired(&db->pager, c->stack[i].pgno);
                     cairn_pager_discard_body(&db->pager, c->stack[i].pgno);
+                }
             }
         }
         cairn_pager_rollback(&db->pager, txn->snapshot.page_count);

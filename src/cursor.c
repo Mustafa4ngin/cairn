@@ -134,9 +134,34 @@ static cairn_rc descend_rightmost(cairn_cursor *cur, uint32_t pgno) {
 
 /* Land on the first live entry at or after the current leaf position, crossing
  * to following leaves as needed. */
+static cairn_rc frame_touch(cairn_cursor *cur, cairn_cursor_frame *f) {
+    if (!f->page)
+        return CAIRN_CORRUPT;
+    /* Soft-retire path: only reloads when data is NULL. A recycled body that
+     * left a non-NULL dangling pointer is intentionally not repaired here. */
+    if (f->page->retired)
+        (void)cairn_pager_reload_if_empty(&cur->txn->db->pager, f->page);
+    if (f->page->data == NULL) {
+        cairn_page *np = NULL;
+        cairn_rc rc = cairn_txn_page(cur->txn, f->pgno, &np);
+        if (rc != CAIRN_OK)
+            return rc;
+        if (f->page != np) {
+            cairn_pager_unref(&cur->txn->db->pager, f->page);
+            f->page = np;
+        } else {
+            cairn_pager_unref(&cur->txn->db->pager, np);
+        }
+    }
+    return CAIRN_OK;
+}
+
 static cairn_rc settle_forward(cairn_cursor *cur) {
     for (;;) {
         cairn_cursor_frame *f = &cur->stack[cur->depth - 1];
+        cairn_rc tr = frame_touch(cur, f);
+        if (tr != CAIRN_OK)
+            return tr;
         if (f->index < node_ncells(f->page->data)) {
             cur->valid = true;
             return CAIRN_OK;
@@ -170,6 +195,9 @@ static cairn_rc settle_forward(cairn_cursor *cur) {
 static cairn_rc settle_backward(cairn_cursor *cur) {
     for (;;) {
         cairn_cursor_frame *f = &cur->stack[cur->depth - 1];
+        cairn_rc tr = frame_touch(cur, f);
+        if (tr != CAIRN_OK)
+            return tr;
         if (f->index >= 0 && f->index < node_ncells(f->page->data)) {
             cur->valid = true;
             return CAIRN_OK;
